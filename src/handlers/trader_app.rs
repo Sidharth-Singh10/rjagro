@@ -17,7 +17,7 @@ use entity::{
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 
 fn trader_id_from_sub(sub: &str) -> Result<i32, StatusCode> {
@@ -232,16 +232,6 @@ pub async fn create_order_handler(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let batch = batches::Entity::find_by_id(payload.batch_id)
-        .one(&db)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-
-    if batch.status.as_ref() != Some(&BatchStatus::Live) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-
     let slot = timeslots::Entity::find_by_id(payload.timeslot_id)
         .one(&db)
         .await
@@ -267,6 +257,17 @@ async fn insert_order_with_inquiry(
             .begin()
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+        // Keep the batch live through commit, including on inquiry-number retries.
+        let batch = batches::Entity::find_by_id(payload.batch_id)
+            .lock_shared()
+            .one(&txn)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        if batch.status != Some(BatchStatus::Live) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
 
         let inquiry_number = match generate_inquiry_number(&txn).await {
             Ok(n) => n,

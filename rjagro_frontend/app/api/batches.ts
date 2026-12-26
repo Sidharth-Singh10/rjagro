@@ -73,22 +73,20 @@ export const activateLiveBatch = async (
     }
 };
 
-export const closeLiveBatch = async (
+export const stopBatchBookings = async (
     batchId: number,
     queryClient: any,
-    setLoading: (loading: boolean) => void,
-    onSuccess?: () => void
+    setLoading: (loading: boolean) => void
 ) => {
     setLoading(true);
 
     try {
-        await api.post(`/insert/batches/${batchId}/close`);
-        queryClient.invalidateQueries(["batches"]);
-        toast.success("Batch closed!");
-        if (onSuccess) onSuccess();
+        await api.post(`/insert/batches/${batchId}/stop-bookings`);
+        await queryClient.invalidateQueries({ queryKey: ["batches"] });
+        toast.success("New bookings stopped. Existing orders are unchanged.");
     } catch (error) {
-        console.error("Error closing batch:", error);
-        toast.error("Error closing batch");
+        console.error("Error stopping bookings:", error);
+        toast.error("Could not stop bookings");
     } finally {
         setLoading(false);
     }

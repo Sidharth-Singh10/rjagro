@@ -7,6 +7,7 @@ use crate::handlers::batch_requirements::create_stock_return;
 use crate::handlers::batch_sales::create_batch_sale;
 use crate::handlers::batches::{
     activate_batch_handler, close_batch_handler, create_batch, create_farm_batch_handler,
+    stop_bookings_handler,
 };
 use crate::handlers::farms::create_farm_handler;
 use crate::handlers::inserts::{
@@ -71,6 +72,7 @@ fn farm_live_routes() -> Router<DatabaseConnection> {
         .route("/batches/{farm_id}", post(create_farm_batch_handler))
         .route("/batches/{id}/activate", post(activate_batch_handler))
         .route("/batches/{id}/close", post(close_batch_handler))
+        .route("/batches/{id}/stop-bookings", post(stop_bookings_handler))
         .route("/batches/{id}/timeslots", post(create_timeslot_handler))
         .layer(from_fn_with_state(
             RequireRoles::new(&[UserRole::Admin, UserRole::Supervisor]),

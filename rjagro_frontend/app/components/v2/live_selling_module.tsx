@@ -8,7 +8,7 @@ import {
     fetchBatches,
     handleAddLiveBatch,
     activateLiveBatch,
-    closeLiveBatch,
+    stopBatchBookings,
     addBatchTimeslot,
     fetchBatchTimeslots,
 } from '@/app/api/batches';
@@ -153,21 +153,22 @@ const LiveSellingModule = () => {
                                                     </button>
                                                 )}
                                                 {batch.status !== 'Closed' && (
-                                                    <>
-                                                        <button
-                                                            onClick={() => toggleAction(batch.batch_id, 'timeslot')}
-                                                            className="flex items-center gap-1 px-3 py-1.5 bg-green-600 text-white text-xs font-medium rounded-lg hover:bg-green-700"
-                                                        >
-                                                            <Clock size={14} /> Timeslot
-                                                        </button>
-                                                        <button
-                                                            onClick={() => closeLiveBatch(batch.batch_id, queryClient, setLoading)}
-                                                            disabled={loading}
-                                                            className="flex items-center gap-1 px-3 py-1.5 bg-red-600 text-white text-xs font-medium rounded-lg hover:bg-red-700 disabled:opacity-50"
-                                                        >
-                                                            <Ban size={14} /> Close
-                                                        </button>
-                                                    </>
+                                                    <button
+                                                        onClick={() => toggleAction(batch.batch_id, 'timeslot')}
+                                                        className="flex items-center gap-1 px-3 py-1.5 bg-green-600 text-white text-xs font-medium rounded-lg hover:bg-green-700"
+                                                    >
+                                                        <Clock size={14} /> Timeslot
+                                                    </button>
+                                                )}
+                                                {batch.status === 'Live' && (
+                                                    <button
+                                                        aria-label={`Stop bookings for batch ${batch.batch_id}`}
+                                                        onClick={() => stopBatchBookings(batch.batch_id, queryClient, setLoading)}
+                                                        disabled={loading}
+                                                        className="flex items-center gap-1 whitespace-nowrap px-3 py-1.5 bg-red-600 text-white text-xs font-medium rounded-lg hover:bg-red-700 disabled:opacity-50"
+                                                    >
+                                                        <Ban size={14} /> Stop bookings
+                                                    </button>
                                                 )}
                                                 <button
                                                     onClick={() => toggleTimeslots(batch.batch_id)}
