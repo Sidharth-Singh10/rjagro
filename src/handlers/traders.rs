@@ -1,5 +1,5 @@
 use crate::consts::{CASH_ACCOUNT_ID, RECEIVABLE_ACCOUNT_ID};
-use crate::handlers::purchases::{internal_error, update_account_balance};
+use crate::handlers::purchases::{internal_error, update_account_balances};
 use crate::models::{CreateTraderPayment, TraderLedgerEntry, TraderReceivable};
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
@@ -151,8 +151,15 @@ pub(crate) async fn post_trader_payment_journal<C: TransactionTrait + sea_orm::C
         .map_err(internal_error("insert ledger credit"))?;
 
     // Crediting receivable decreases the asset; debiting pooled cash increases it.
-    update_account_balance(txn, receivable_account_id, Some(amount), false).await?;
-    update_account_balance(txn, cash_account_id, Some(amount), true).await?;
+    // Apply in ascending account id order (101 then 110) to avoid lock cycles.
+    update_account_balances(
+        txn,
+        vec![
+            (cash_account_id, amount, true),
+            (receivable_account_id, amount, false),
+        ],
+    )
+    .await?;
 
     Ok(())
 }

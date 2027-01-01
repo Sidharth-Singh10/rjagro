@@ -2,7 +2,7 @@ use crate::consts::CASH_ACCOUNT_ID;
 use crate::consts::RECEIVABLE_ACCOUNT_ID;
 use crate::consts::REVENUE_ACCOUNT_ID;
 use crate::handlers::purchases::internal_error;
-use crate::handlers::purchases::update_account_balance;
+use crate::handlers::purchases::{update_account_balance, update_account_balances};
 use crate::models::CreateBatchSale;
 use axum::{
     extract::{Path, State},
@@ -248,12 +248,16 @@ pub async fn insert_batch_sales_ledger_entries<C: TransactionTrait + sea_orm::Co
         .await
         .map_err(internal_error("insert ledger credit for batch sale"))?;
 
-    // --- Update account balances ---
-    // Cash account increases (Asset): pass is_debit = true
-    update_account_balance(txn, debit_account_id, Some(sale_value), true).await?;
-
-    // Revenue account increases (Revenue): pass is_debit = false (credit increases revenue)
-    update_account_balance(txn, REVENUE_ACCOUNT_ID, Some(sale_value), false).await?;
+    // --- Update account balances (ascending account id order) ---
+    // Debit increases the asset (cash 101 or receivable 110); credit increases revenue 108.
+    update_account_balances(
+        txn,
+        vec![
+            (debit_account_id, sale_value, true),
+            (REVENUE_ACCOUNT_ID, sale_value, false),
+        ],
+    )
+    .await?;
 
     Ok(())
 }

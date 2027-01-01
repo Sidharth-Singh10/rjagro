@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::consts::round_money;
+use crate::consts::{has_at_most_two_decimals, round_money};
 use crate::handlers::batch_sales::{insert_batch_sales_ledger_entries, update_batch_financials};
 use crate::handlers::trader_app::{build_order_response, build_order_responses, order_status_str, parse_order_status};
 use crate::models::{
@@ -158,7 +158,10 @@ pub async fn enter_weight_handler(
     Json(payload): Json<WeightPayload>,
 ) -> Result<Json<OrderResponse>, StatusCode> {
     let actor_id = supervisor_id_from_sub(&sub)?;
-    if payload.actual_weight <= Decimal::ZERO || payload.actual_birds <= 0 {
+    if payload.actual_weight <= Decimal::ZERO
+        || payload.actual_birds <= 0
+        || !has_at_most_two_decimals(payload.actual_weight)
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
 
@@ -293,6 +296,8 @@ pub async fn close_order_handler(
     if payload.actual_weight <= Decimal::ZERO
         || payload.actual_birds <= 0
         || payload.entry_rate < Decimal::ZERO
+        || !has_at_most_two_decimals(payload.actual_weight)
+        || !has_at_most_two_decimals(payload.entry_rate)
     {
         return Err(StatusCode::BAD_REQUEST);
     }

@@ -17,3 +17,9 @@ use rust_decimal::{Decimal, RoundingStrategy};
 pub fn round_money(amount: Decimal) -> Decimal {
     amount.round_dp_with_strategy(2, RoundingStrategy::MidpointAwayFromZero)
 }
+
+/// True when `amount` has no more than 2 meaningful decimal places
+/// (trailing zeroes do not count, so `100.500` is accepted as `100.5`).
+pub fn has_at_most_two_decimals(amount: Decimal) -> bool {
+    amount.normalize().scale() <= 2
+}

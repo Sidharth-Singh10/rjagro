@@ -1,7 +1,9 @@
-use crate::handlers::supervisor_app::close_order_handler;
+use crate::handlers::supervisor_app::{close_order_handler, enter_weight_handler};
 use crate::handlers::trader_ledger::{create_trader_payment_handler, trader_ledger_handler};
 use crate::handlers::traders::create_trader_payment;
-use crate::models::{CloseOrderPayload, CreateTraderPayment, CreateTraderPaymentPayload};
+use crate::models::{
+    CloseOrderPayload, CreateTraderPayment, CreateTraderPaymentPayload, WeightPayload,
+};
 use axum::extract::{Path, State};
 use axum::Extension;
 use chrono::NaiveDate;
@@ -684,4 +686,419 @@ async fn app_payment_requires_linked_legacy_trader() {
         .await
         .unwrap()
         .is_empty());
+}
+
+#[tokio::test]
+async fn close_and_weigh_reject_measurements_with_more_than_two_meaningful_decimals() {
+    let db = test_db().await;
+    seed_base(&db).await;
+
+    // More than 2 meaningful decimals in weight would be rounded by orders.numeric(12,2)
+    // while batch_sales.avg_weight would use the unrounded value.
+    let bad_weight = close_order_handler(
+        State(db.clone()),
+        Path(1),
+        Extension("5".to_string()),
+        axum::Json(CloseOrderPayload {
+            actual_weight: dec("100.505"),
+            actual_birds: 10,
+            entry_rate: dec("100.00"),
+        }),
+    )
+    .await;
+    assert_eq!(bad_weight.unwrap_err(), axum::http::StatusCode::BAD_REQUEST);
+
+    // orders.entry_rate is numeric(12,2), whereas batch_sales.rate is unbounded.
+    let bad_rate = close_order_handler(
+        State(db.clone()),
+        Path(1),
+        Extension("5".to_string()),
+        axum::Json(CloseOrderPayload {
+            actual_weight: dec("100.50"),
+            actual_birds: 10,
+            entry_rate: dec("100.005"),
+        }),
+    )
+    .await;
+    assert_eq!(bad_rate.unwrap_err(), axum::http::StatusCode::BAD_REQUEST);
+
+    let bad_weigh = enter_weight_handler(
+        State(db.clone()),
+        Path(1),
+        Extension("5".to_string()),
+        axum::Json(WeightPayload {
+            actual_weight: dec("100.505"),
+            actual_birds: 10,
+        }),
+    )
+    .await;
+    assert_eq!(bad_weigh.unwrap_err(), axum::http::StatusCode::BAD_REQUEST);
+
+    let order = orders::Entity::find_by_id(1)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(order.status, OrderStatus::WeightEntered);
+    assert_eq!(order.total_amount, None);
+    assert!(batch_sales::Entity::find()
+        .all(&db)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(ledger_entries::Entity::find()
+        .all(&db)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(audit_log::Entity::find().all(&db).await.unwrap().is_empty());
+
+    // Trailing zeroes are not meaningful decimals; the accepted values are the
+    // same ones persisted to orders, batch_sales and the journal.
+    let ok = close_order_handler(
+        State(db.clone()),
+        Path(1),
+        Extension("5".to_string()),
+        axum::Json(CloseOrderPayload {
+            actual_weight: dec("100.500"),
+            actual_birds: 10,
+            entry_rate: dec("123.450"),
+        }),
+    )
+    .await
+    .expect("trailing zeroes accepted");
+    assert_eq!(ok.0.total_amount, Some(dec("12406.73")));
+
+    let order = orders::Entity::find_by_id(1)
+        .one(&db)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(order.actual_weight.unwrap(), dec("100.50"));
+    assert_eq!(order.entry_rate.unwrap(), dec("123.45"));
+    let sale = batch_sales::Entity::find().one(&db).await.unwrap().unwrap();
+    assert_eq!(sale.rate, order.entry_rate.unwrap());
+    assert_eq!(sale.value, order.total_amount.unwrap());
+    let journal = ledger_entries::Entity::find().all(&db).await.unwrap();
+    assert_eq!(journal.len(), 2);
+    assert!(journal
+        .iter()
+        .all(|e| e.debit == Some(dec("12406.73")) || e.credit == Some(dec("12406.73"))));
+}
+
+const PG_SCHEMA: &str = r#"
+CREATE TYPE ledger_account_type AS ENUM ('asset', 'liability', 'equity', 'revenue', 'expense');
+CREATE TYPE ledger_entry_type AS ENUM ('debit', 'payment');
+CREATE TYPE payment_mode AS ENUM ('cash', 'bank');
+CREATE TABLE ledger_accounts (
+    account_id INTEGER PRIMARY KEY,
+    name VARCHAR(150) NOT NULL,
+    account_type ledger_account_type NOT NULL,
+    current_balance NUMERIC(18,2) NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE traders (
+    trader_id SERIAL PRIMARY KEY,
+    name VARCHAR(100) NOT NULL,
+    phone_number VARCHAR(15) NOT NULL,
+    address TEXT NOT NULL,
+    bank_account_no VARCHAR(100) NOT NULL,
+    bank_name VARCHAR(100) NOT NULL,
+    ifsc_code VARCHAR(20) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE app_traders (
+    id SERIAL PRIMARY KEY,
+    email VARCHAR(255) NOT NULL,
+    name VARCHAR(150) NOT NULL,
+    phone VARCHAR(15) NOT NULL,
+    credit_limit NUMERIC(18,2),
+    credit_terms_days INTEGER,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    password_hash VARCHAR(255) NOT NULL,
+    linked_trader_id INTEGER REFERENCES traders(trader_id)
+);
+CREATE TABLE trader_ledger_entries (
+    id SERIAL PRIMARY KEY,
+    trader_id INTEGER NOT NULL REFERENCES app_traders(id),
+    order_id INTEGER,
+    type ledger_entry_type NOT NULL,
+    amount NUMERIC(18,2) NOT NULL,
+    payment_mode payment_mode,
+    screenshot_url TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE trader_payments (
+    payment_id SERIAL PRIMARY KEY,
+    trader_id INTEGER NOT NULL REFERENCES traders(trader_id),
+    amount NUMERIC(18,2) NOT NULL,
+    payment_date DATE NOT NULL,
+    payment_mode VARCHAR(50),
+    reference_number VARCHAR(100),
+    notes TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_by INTEGER,
+    txn_group_id UUID
+);
+CREATE TABLE ledger_entries (
+    entry_id SERIAL PRIMARY KEY,
+    account_id INTEGER NOT NULL REFERENCES ledger_accounts(account_id),
+    debit NUMERIC(18,2),
+    credit NUMERIC(18,2),
+    txn_date DATE NOT NULL,
+    reference_table VARCHAR(100),
+    reference_id INTEGER,
+    narration TEXT,
+    txn_group_id UUID NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    created_by INTEGER
+);
+"#;
+
+struct TempPostgres {
+    dir: std::path::PathBuf,
+}
+
+impl Drop for TempPostgres {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("pg_ctl")
+            .args([
+                "-D",
+                self.dir.to_str().unwrap_or_default(),
+                "-m",
+                "immediate",
+                "stop",
+            ])
+            .output();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn start_temp_postgres() -> Option<(String, TempPostgres)> {
+    // Running initdb/postgres as root is refused by PostgreSQL.
+    if let Ok(out) = std::process::Command::new("id").arg("-u").output() {
+        if String::from_utf8_lossy(&out.stdout).trim() == "0" {
+            return None;
+        }
+    }
+    let version = match std::process::Command::new("pg_ctl")
+        .arg("--version")
+        .output()
+    {
+        Ok(out) if out.status.success() => out,
+        Ok(_) => {
+            eprintln!("pg_ctl --version failed");
+            return None;
+        }
+        Err(e) => {
+            eprintln!("pg_ctl unavailable: {e}");
+            return None;
+        }
+    };
+    let _ = version;
+
+    let base = if std::path::Path::new("/tmp/opencode").is_dir() {
+        std::path::PathBuf::from("/tmp/opencode")
+    } else {
+        std::env::temp_dir()
+    };
+    let dir = base.join(format!("rjagro-pg-concurrency-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).ok()?;
+
+    let init = match std::process::Command::new("initdb")
+        .args([
+            "-D",
+            dir.to_str()?,
+            "-A",
+            "trust",
+            "-U",
+            "postgres",
+            "--no-locale",
+            "-E",
+            "UTF8",
+            "--no-sync",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("initdb unavailable: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+    };
+    if !init.status.success() {
+        eprintln!("initdb failed: {}", String::from_utf8_lossy(&init.stderr));
+        let _ = std::fs::remove_dir_all(&dir);
+        return None;
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+    drop(listener);
+
+    let socket_dir = dir.to_str()?;
+    let options = format!(
+        "-p {port} -c listen_addresses=127.0.0.1 -c unix_socket_directories={socket_dir} -c fsync=off -c full_page_writes=off -c deadlock_timeout=100ms"
+    );
+    let started = match std::process::Command::new("pg_ctl")
+        .args(["-D", dir.to_str()?, "-o", &options, "-w", "start"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .output()
+    {
+        Ok(out) => out,
+        Err(e) => {
+            eprintln!("pg_ctl start unavailable: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+    };
+    if !started.status.success() {
+        eprintln!(
+            "pg_ctl start failed on port {port}: {}",
+            String::from_utf8_lossy(&started.stderr)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        return None;
+    }
+    let url = format!("postgres://postgres@127.0.0.1:{port}/postgres");
+    Some((url, TempPostgres { dir }))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_app_payments_sharing_accounts_with_fk_do_not_deadlock_or_lose_updates() {
+    let (base_url, temp_pg) = match std::env::var("TEST_DATABASE_URL") {
+        Ok(url) => (url, None),
+        Err(_) => match start_temp_postgres() {
+            Some((url, server)) => (url, Some(server)),
+            None => {
+                eprintln!(
+                    "skipping PostgreSQL concurrency regression: set TEST_DATABASE_URL or install PostgreSQL"
+                );
+                return;
+            }
+        },
+    };
+
+    let mut admin_opt = ConnectOptions::new(base_url.clone());
+    admin_opt.max_connections(1).sqlx_logging(false);
+    let admin = Database::connect(admin_opt)
+        .await
+        .expect("connect PostgreSQL admin");
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let schema = format!("credit_flow_{pid}_{nanos}");
+    admin
+        .execute_unprepared(&format!("CREATE SCHEMA \"{schema}\""))
+        .await
+        .expect("create isolated schema");
+
+    let mut opt = ConnectOptions::new(base_url.clone());
+    opt.max_connections(6)
+        .set_schema_search_path(schema.clone())
+        .sqlx_logging(false);
+    let db = Database::connect(opt)
+        .await
+        .expect("connect isolated schema");
+    for stmt in PG_SCHEMA.split(';') {
+        let stmt = stmt.trim();
+        if !stmt.is_empty() {
+            db.execute_unprepared(stmt)
+                .await
+                .expect("PostgreSQL schema");
+        }
+    }
+    let seed = r#"
+        INSERT INTO ledger_accounts (account_id, name, account_type, current_balance) VALUES
+            (101, 'Cash', 'asset', 1000.00),
+            (110, 'Receivable', 'asset', 500.00),
+            (108, 'Sales', 'revenue', 2000.00);
+        INSERT INTO traders (trader_id, name, phone_number, address, bank_account_no, bank_name, ifsc_code) VALUES
+            (10, 'Legacy Trader', '9999999999', 'Addr', '123', 'Bank', 'IFSC');
+        INSERT INTO app_traders (id, email, name, phone, credit_limit, credit_terms_days, password_hash, linked_trader_id) VALUES
+            (1, 'trader1@test.local', 'App Trader', '8888888888', 50000.00, 7, 'hash', 10);
+        SELECT setval(pg_get_serial_sequence('traders', 'trader_id'), 100);
+        SELECT setval(pg_get_serial_sequence('app_traders', 'id'), 100);
+    "#;
+    for stmt in seed.split(';') {
+        let stmt = stmt.trim();
+        if !stmt.is_empty() {
+            db.execute_unprepared(stmt).await.expect("PostgreSQL seed");
+        }
+    }
+
+    // Each pair shares accounts 101 and 110 and has FK inserts into ledger_entries,
+    // so the previous SELECT FOR UPDATE upgrade deadlocked under KEY SHARE.
+    for round in 0..20 {
+        let amount = Decimal::from(1);
+        let (first, second) = tokio::join!(
+            create_trader_payment_handler(
+                State(db.clone()),
+                Path(1),
+                Extension("42".to_string()),
+                Extension(UserRole::Accountant),
+                axum::Json(CreateTraderPaymentPayload {
+                    amount,
+                    payment_mode: "cash".to_string(),
+                    screenshot_url: None,
+                }),
+            ),
+            create_trader_payment_handler(
+                State(db.clone()),
+                Path(1),
+                Extension("43".to_string()),
+                Extension(UserRole::Supervisor),
+                axum::Json(CreateTraderPaymentPayload {
+                    amount,
+                    payment_mode: "bank".to_string(),
+                    screenshot_url: None,
+                }),
+            )
+        );
+        assert!(
+            first.is_ok(),
+            "first concurrent payment failed in round {round}: {first:?}"
+        );
+        assert!(
+            second.is_ok(),
+            "second concurrent payment failed in round {round}: {second:?}"
+        );
+    }
+
+    assert_eq!(balance(&db, 101).await, dec("1040.00"));
+    assert_eq!(balance(&db, 110).await, dec("460.00"));
+    assert_eq!(
+        trader_ledger_entries::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .len(),
+        40
+    );
+    assert_eq!(
+        trader_payments::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .len(),
+        40
+    );
+    assert_eq!(
+        ledger_entries::Entity::find().all(&db).await.unwrap().len(),
+        80
+    );
+
+    let _ = db.close().await;
+    let _ = admin
+        .execute_unprepared(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+        .await;
+    let _ = admin.close().await;
+    drop(temp_pg);
 }

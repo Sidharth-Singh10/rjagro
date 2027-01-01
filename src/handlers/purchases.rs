@@ -14,7 +14,7 @@ use sea_orm::ActiveModelTrait;
 use sea_orm::ColumnTrait;
 use sea_orm::EntityTrait;
 use sea_orm::TransactionTrait;
-use sea_orm::{prelude::Decimal, QueryFilter, QuerySelect};
+use sea_orm::{prelude::Decimal, DbBackend, QueryFilter, Statement};
 use sea_orm::{ActiveValue::Set, DatabaseConnection};
 use uuid::Uuid;
 
@@ -249,52 +249,74 @@ async fn insert_ledger_entries<C: TransactionTrait + sea_orm::ConnectionTrait>(
     Ok(())
 }
 
+/// Apply several balance changes in ascending account-id order so concurrent
+/// postings that touch the same accounts cannot form a lock cycle.
+pub(crate) async fn update_account_balances<C: TransactionTrait + sea_orm::ConnectionTrait>(
+    txn: &C,
+    mut updates: Vec<(i32, Decimal, bool)>,
+) -> Result<(), StatusCode> {
+    updates.sort_by_key(|(account_id, _, _)| *account_id);
+    for (account_id, amount, is_debit) in updates {
+        update_account_balance(txn, account_id, Some(amount), is_debit).await?;
+    }
+    Ok(())
+}
+
 pub async fn update_account_balance<C: TransactionTrait + sea_orm::ConnectionTrait>(
     txn: &C,
     account_id: i32,
     amount: Option<Decimal>,
     is_debit: bool, // true = debit, false = credit
 ) -> Result<(), StatusCode> {
-    // 1. Fetch and lock the account row so concurrent postings cannot lose an update.
-    if let Some(account) = ledger_accounts::Entity::find_by_id(account_id)
-        .lock_exclusive()
+    use entity::sea_orm_active_enums::LedgerAccountType;
+
+    // Plain read: the write below is a single atomic increment. Avoid SELECT
+    // FOR UPDATE here because journal inserts hold FK KEY SHARE locks on this
+    // row; upgrading that lock in two transactions can deadlock. An UPDATE of
+    // non-key columns takes FOR NO KEY UPDATE, which is compatible with KEY SHARE.
+    let account = ledger_accounts::Entity::find_by_id(account_id)
         .one(txn)
         .await
         .map_err(internal_error("fetch ledger account"))?
-    {
-        let mut active_account: ledger_accounts::ActiveModel = account.clone().into();
+        .ok_or(StatusCode::BAD_REQUEST)?;
 
-        let current_balance = active_account.current_balance.take().unwrap_or_default();
-        let amount = amount.unwrap_or_default();
-
-        // Decide effect based on account type
-        use entity::sea_orm_active_enums::LedgerAccountType;
-        let new_balance = match account.account_type {
-            LedgerAccountType::Asset | LedgerAccountType::Expense => {
-                if is_debit {
-                    current_balance + amount
-                } else {
-                    current_balance - amount
-                }
+    let amount = amount.unwrap_or_default();
+    let signed_delta = match account.account_type {
+        LedgerAccountType::Asset | LedgerAccountType::Expense => {
+            if is_debit {
+                amount
+            } else {
+                -amount
             }
-            LedgerAccountType::Liability
-            | LedgerAccountType::Equity
-            | LedgerAccountType::Revenue => {
-                if is_debit {
-                    current_balance - amount
-                } else {
-                    current_balance + amount
-                }
+        }
+        LedgerAccountType::Liability | LedgerAccountType::Equity | LedgerAccountType::Revenue => {
+            if is_debit {
+                -amount
+            } else {
+                amount
             }
-        };
+        }
+    };
 
-        active_account.current_balance = Set(new_balance);
-
-        active_account
-            .update(txn)
-            .await
-            .map_err(internal_error("update ledger account balance"))?;
-    } else {
+    let backend = txn.get_database_backend();
+    let sql = match backend {
+        DbBackend::Postgres => {
+            "UPDATE ledger_accounts SET current_balance = current_balance + $1 WHERE account_id = $2"
+        }
+        DbBackend::Sqlite => {
+            "UPDATE ledger_accounts SET current_balance = current_balance + ? WHERE account_id = ?"
+        }
+        _ => return Err(StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    let result = txn
+        .execute(Statement::from_sql_and_values(
+            backend,
+            sql,
+            vec![signed_delta.into(), account_id.into()],
+        ))
+        .await
+        .map_err(internal_error("update ledger account balance"))?;
+    if result.rows_affected() == 0 {
         return Err(StatusCode::BAD_REQUEST);
     }
 

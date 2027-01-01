@@ -17,7 +17,15 @@
   convention; the channel stays recorded on both receipt rows.
 - Partial and full collections are separate receipt transactions. Amounts are
   normalised to 2 decimal places once and reused on the receipt, journal and
-  balances. Account balance updates lock the account row to avoid lost updates.
+  balances. Order-close measurements (`actual_weight`, `entry_rate`, and the
+  weight-entry `actual_weight`) must have at most 2 meaningful decimals so the
+  values persisted to `orders` match the values used for `batch_sales` and the
+  journal; inputs with extra meaningful decimals are rejected.
+- Balance updates use a single atomic signed SQL increment per account, applied
+  in ascending account-id order across each sale/receipt. This avoids both lost
+  updates and the PostgreSQL deadlock caused by upgrading a foreign-key
+  `KEY SHARE` lock to `FOR UPDATE`; the update takes `FOR NO KEY UPDATE`, which
+  is compatible with `KEY SHARE`, and SQLite tests use the same increment SQL.
 
 ## Reverse direction: legacy web receipts (scope and limitation)
 
@@ -51,3 +59,20 @@ Safe handling:
    `trader_payments`), let the legacy web form choose the target app sale, and
    only then mirror or post once into the app ledger. Do not backfill or change
    historical receipts as part of this change.
+
+## Unreconciled legacy order collection risk
+
+New supervisor order credit sales are written to `batch_sales` with the linked
+legacy `trader_id`, so the legacy web `amount_due` includes those new app order
+sales. A collector using the legacy web route `POST /insert/trader_payment` for
+that legacy trader can therefore record a receipt that settles the legacy view
+but does not reduce the app trader's `trader_ledger_entries` balance. The app
+will keep showing the order as due, and a second collection through the app
+route would post another receipt/journal (over-collection risk).
+
+Operational control until an explicit allocation exists: do not collect linked
+app order credit sales through the legacy web payment form; use the app ledger
+payment action, which writes both books. Reconcile each linked trader's legacy
+receipts and app receipts against separately agreed opening/cutover balances
+before treating either balance as collectible. Existing/historical legacy
+receipts and balances are intentionally left unchanged by this code change.
