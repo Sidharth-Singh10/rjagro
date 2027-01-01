@@ -1,4 +1,5 @@
 use crate::handlers::batch_sales::compute_total_expenses;
+use crate::handlers::order_transitions::expire_pending_orders_for_batch;
 use crate::models::*;
 use axum::{extract::State, http::StatusCode, Json};
 use chrono::Utc;
@@ -387,9 +388,9 @@ pub async fn create_batch_closure_summary(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    // Lock the owning batch before reading sales or summary so closure summary
-    // saves serialize with sale/void flows on the same batch.
-    let locked_batch = batches::Entity::find_by_id(payload.batch_id)
+    // Lock the batch before touching orders, matching the dedicated closure
+    // path's batch -> orders lock order.
+    let batch = batches::Entity::find_by_id(payload.batch_id)
         .lock_exclusive()
         .one(&txn)
         .await
@@ -431,7 +432,7 @@ pub async fn create_batch_closure_summary(
 
     // Upsert: re-closing an already-closed batch updates the existing row
     // instead of inserting a duplicate.
-    if let Some(existing) = batch_closure_summary::Entity::find()
+    let saved = if let Some(existing) = batch_closure_summary::Entity::find()
         .filter(batch_closure_summary::Column::BatchId.eq(payload.batch_id))
         .one(&txn)
         .await
@@ -444,59 +445,46 @@ pub async fn create_batch_closure_summary(
         am.available_chicken_count = Set(payload.available_chicken_count);
         am.revenue = Set(revenue);
         am.gross_profit = Set(gross_profit);
-        let updated = am
-            .update(&txn)
+        am.update(&txn)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-        let mut batch: batches::ActiveModel = locked_batch.clone().into();
-
-        batch.status = Set(Some(BatchStatus::Closed));
-        batch.end_date = Set(payload.end_date);
-
-        batch
-            .update(&txn)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    } else {
+        let new_record = batch_closure_summary::ActiveModel {
+            batch_id: Set(payload.batch_id),
+            start_date: Set(payload.start_date),
+            end_date: Set(payload.end_date),
+            initial_chicken_count: Set(payload.initial_chicken_count),
+            available_chicken_count: Set(payload.available_chicken_count),
+            revenue: Set(revenue),
+            gross_profit: Set(gross_profit),
+            ..Default::default()
+        };
+        new_record
+            .insert(&txn)
             .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-        txn.commit()
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-        return Ok(Json(updated));
-    }
-
-    let new_record = batch_closure_summary::ActiveModel {
-        batch_id: Set(payload.batch_id),
-        start_date: Set(payload.start_date),
-        end_date: Set(payload.end_date),
-        initial_chicken_count: Set(payload.initial_chicken_count),
-        available_chicken_count: Set(payload.available_chicken_count),
-        revenue: Set(revenue),
-        gross_profit: Set(gross_profit),
-        ..Default::default()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     };
 
-    let inserted = new_record
-        .insert(&txn)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let closed_at = batch.closed_at.unwrap_or_else(|| Utc::now().into());
+    let mut batch_active: batches::ActiveModel = batch.into();
+    batch_active.status = Set(Some(BatchStatus::Closed));
+    batch_active.closed_at = Set(Some(closed_at));
+    batch_active.end_date = Set(payload.end_date);
+    if batch_active.update(&txn).await.is_err() {
+        let _ = txn.rollback().await;
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
 
-    let mut batch: batches::ActiveModel = locked_batch.into();
-
-    batch.status = Set(Some(BatchStatus::Closed));
-    batch.end_date = Set(payload.end_date);
-
-    batch
-        .update(&txn)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Err(status) = expire_pending_orders_for_batch(&txn, payload.batch_id).await {
+        let _ = txn.rollback().await;
+        return Err(status);
+    }
 
     txn.commit()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    Ok(Json(inserted))
+    Ok(Json(saved))
 }
 
 pub async fn create_ledger_entry(
@@ -576,4 +564,157 @@ pub async fn create_ledger_entry(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(Json(inserted_entry))
+}
+
+
+#[cfg(test)]
+mod closure_summary_tests {
+    use super::*;
+    use crate::handlers::test_support::{
+        date, insert_batch, insert_order, insert_reference_rows, test_db,
+    };
+    use entity::sea_orm_active_enums::{BatchStatus, OrderStatus};
+    use sea_orm::{ColumnTrait, ConnectionTrait, DbBackend, QueryFilter, Statement};
+
+    fn payload() -> CreateBatchClosureSummary {
+        CreateBatchClosureSummary {
+            batch_id: 7,
+            start_date: date(),
+            end_date: date(),
+            initial_chicken_count: 100,
+            available_chicken_count: 90,
+            revenue: Decimal::from(500),
+        }
+    }
+
+    async fn run_summary_close(existing_summary: bool) {
+        let db = test_db().await;
+        insert_reference_rows(&db).await;
+        insert_batch(&db, 7, BatchStatus::Live, None).await;
+        if existing_summary {
+            batch_closure_summary::ActiveModel {
+                id: Set(3),
+                batch_id: Set(7),
+                start_date: Set(date()),
+                end_date: Set(date()),
+                initial_chicken_count: Set(1),
+                available_chicken_count: Set(1),
+                revenue: Set(Decimal::from(1)),
+                gross_profit: Set(Decimal::from(1)),
+            }
+            .insert(&db)
+            .await
+            .unwrap();
+        }
+        let pending = insert_order(&db, 11, 7, OrderStatus::Pending).await;
+        let weight = insert_order(&db, 12, 7, OrderStatus::WeightEntered).await;
+
+        let response = create_batch_closure_summary(State(db.clone()), Json(payload()))
+            .await
+            .expect("summary closure should succeed");
+        assert_eq!(response.0.batch_id, 7);
+        assert_eq!(response.0.available_chicken_count, 90);
+        assert_eq!(response.0.revenue, Decimal::from(500));
+
+        let summaries = batch_closure_summary::Entity::find()
+            .filter(batch_closure_summary::Column::BatchId.eq(7))
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(summaries.len(), 1, "existing summary must be updated, not duplicated");
+        assert_eq!(summaries[0].available_chicken_count, 90);
+        assert_eq!(summaries[0].revenue, Decimal::from(500));
+
+        let batch_after = batches::Entity::find_by_id(7)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch_after.status, Some(BatchStatus::Closed));
+        assert!(batch_after.closed_at.is_some());
+        assert_eq!(batch_after.end_date, date());
+
+        let pending_after = orders::Entity::find_by_id(pending.order_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending_after.status, OrderStatus::Expired);
+        assert!(pending_after.expired_at.is_some());
+
+        let weight_after = orders::Entity::find_by_id(weight.order_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(weight_after.status, OrderStatus::WeightEntered);
+        assert_eq!(weight_after.weight_entered_at, weight.weight_entered_at);
+        assert!(weight_after.expired_at.is_none());
+
+        let pending_audits = audit_log::Entity::find()
+            .filter(audit_log::Column::OrderId.eq(pending.order_id))
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(pending_audits.len(), 1);
+        assert_eq!(pending_audits[0].actor_type, "system");
+        assert_eq!(pending_audits[0].action, "status_change");
+        assert_eq!(pending_audits[0].old_value.as_deref(), Some("PENDING"));
+        assert_eq!(pending_audits[0].new_value.as_deref(), Some("EXPIRED"));
+
+        let weight_audits = audit_log::Entity::find()
+            .filter(audit_log::Column::OrderId.eq(weight.order_id))
+            .all(&db)
+            .await
+            .unwrap();
+        assert!(weight_audits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn summary_create_path_expires_pending_and_audits() {
+        run_summary_close(false).await;
+    }
+
+    #[tokio::test]
+    async fn summary_update_path_expires_pending_and_audits() {
+        run_summary_close(true).await;
+    }
+
+    #[tokio::test]
+    async fn summary_close_rolls_back_everything_when_expiry_audit_fails() {
+        let db = test_db().await;
+        insert_reference_rows(&db).await;
+        insert_batch(&db, 7, BatchStatus::Live, None).await;
+        insert_order(&db, 11, 7, OrderStatus::Pending).await;
+        db.execute(Statement::from_string(
+            DbBackend::Sqlite,
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'audit failure'); END",
+        ))
+        .await
+        .unwrap();
+
+        let result = create_batch_closure_summary(State(db.clone()), Json(payload())).await;
+        assert_eq!(result.map(|_| ()), Err(StatusCode::INTERNAL_SERVER_ERROR));
+
+        let batch_after = batches::Entity::find_by_id(7)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch_after.status, Some(BatchStatus::Live));
+        assert!(batch_after.closed_at.is_none());
+        let summaries = batch_closure_summary::Entity::find()
+            .filter(batch_closure_summary::Column::BatchId.eq(7))
+            .all(&db)
+            .await
+            .unwrap();
+        assert!(summaries.is_empty());
+        let order_after = orders::Entity::find_by_id(11)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(order_after.status, OrderStatus::Pending);
+        assert!(order_after.expired_at.is_none());
+    }
 }

@@ -12,7 +12,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use chrono::Utc;
@@ -35,8 +35,8 @@ use super::supervisor_app::{
 use super::trader_app::{cancel_order_handler, create_order_handler};
 use super::trader_ledger::create_trader_payment_handler;
 use crate::models::{
-    CloseOrderPayload, CreateBatchSale, CreateOrderPayload, CreateTraderPaymentPayload,
-    RejectOrderPayload, WeightPayload,
+    ClearWeightQuery, CloseOrderPayload, CreateBatchSale, CreateOrderPayload,
+    CreateTraderPaymentPayload, RejectOrderPayload, WeightPayload,
 };
 
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -768,7 +768,17 @@ async fn competing_close_and_clear_weight_are_mutually_exclusive() {
             )
             .await
         },
-        async move { clear_weight_handler(State(db2), Path(order_id), Extension(actor2)).await },
+        async move {
+            clear_weight_handler(
+                State(db2),
+                Path(order_id),
+                Extension(actor2),
+                Query(ClearWeightQuery {
+                    confirm_expired: false,
+                }),
+            )
+            .await
+        },
     )
     .await;
 
@@ -1113,7 +1123,15 @@ async fn batch_close_and_clear_weight_never_leave_pending_on_closed_batch() {
         batch_id,
         async move { close_batch_handler(State(db1), Path(batch_id)).await },
         async move {
-            clear_weight_handler(State(db2), Path(order_id), Extension(supervisor)).await
+            clear_weight_handler(
+                State(db2),
+                Path(order_id),
+                Extension(supervisor),
+                Query(ClearWeightQuery {
+                    confirm_expired: false,
+                }),
+            )
+            .await
         },
     )
     .await;

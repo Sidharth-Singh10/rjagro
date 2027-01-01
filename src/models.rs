@@ -987,6 +987,12 @@ pub struct WeightPayload {
     pub actual_birds: i32,
 }
 
+#[derive(Deserialize, Default)]
+pub struct ClearWeightQuery {
+    #[serde(default)]
+    pub confirm_expired: bool,
+}
+
 #[derive(Deserialize)]
 pub struct CloseOrderPayload {
     pub actual_weight: Decimal,

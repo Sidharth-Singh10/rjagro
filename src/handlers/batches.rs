@@ -383,32 +383,74 @@ pub async fn create_farm_batch_handler(
 }
 
 /// POST /insert/batches/{id}/activate
-/// Sets avg_body_weight and moves status open -> live.
+/// Sets avg_body_weight and moves status open -> live via a guarded transition.
 pub async fn activate_batch_handler(
     State(db): State<DatabaseConnection>,
     Path(batch_id): Path<i32>,
     Json(payload): Json<ActivateBatchPayload>,
 ) -> Result<Json<batches::Model>, StatusCode> {
-    let batch = batches::Entity::find_by_id(batch_id)
-        .one(&db)
+    let txn = db
+        .begin()
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    if batch.status.as_ref() != Some(&BatchStatus::Open) {
-        return Err(StatusCode::BAD_REQUEST);
+    match batches::Entity::find_by_id(batch_id)
+        .lock_exclusive()
+        .one(&txn)
+        .await
+    {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            let _ = txn.rollback().await;
+            return Err(StatusCode::NOT_FOUND);
+        }
+        Err(_) => {
+            let _ = txn.rollback().await;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
     }
 
-    let mut active: batches::ActiveModel = batch.into();
-    active.status = Set(Some(BatchStatus::Live));
-    active.avg_body_weight = Set(Some(payload.avg_body_weight));
-    active.activated_at = Set(Some(Utc::now().into()));
-
-    active
-        .update(&db)
+    let changes = batches::ActiveModel {
+        status: Set(Some(BatchStatus::Live)),
+        avg_body_weight: Set(Some(payload.avg_body_weight)),
+        activated_at: Set(Some(Utc::now().into())),
+        ..Default::default()
+    };
+    match batches::Entity::update_many()
+        .set(changes)
+        .filter(batches::Column::BatchId.eq(batch_id))
+        .filter(batches::Column::Status.eq(BatchStatus::Open))
+        .exec(&txn)
         .await
-        .map(Json)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    {
+        Ok(result) if result.rows_affected == 1 => {}
+        Ok(_) => {
+            let _ = txn.rollback().await;
+            return Err(StatusCode::CONFLICT);
+        }
+        Err(_) => {
+            let _ = txn.rollback().await;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    }
+
+    let updated = match batches::Entity::find_by_id(batch_id).one(&txn).await {
+        Ok(Some(batch)) => batch,
+        Ok(None) => {
+            let _ = txn.rollback().await;
+            return Err(StatusCode::NOT_FOUND);
+        }
+        Err(_) => {
+            let _ = txn.rollback().await;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
+
+    txn.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(Json(updated))
 }
 
 /// Stop taking new bookings without closing the production batch.
@@ -527,4 +569,134 @@ pub async fn close_batch_handler(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(Json(updated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handlers::test_support::{insert_batch, insert_order, insert_reference_rows, test_db};
+    use entity::sea_orm_active_enums::OrderStatus;
+    use entity::{audit_log, orders};
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    #[tokio::test]
+    async fn close_batch_expires_pending_orders_and_preserves_weight_entered() {
+        let db = test_db().await;
+        insert_reference_rows(&db).await;
+        insert_batch(&db, 1, BatchStatus::Live, None).await;
+        let pending = insert_order(&db, 10, 1, OrderStatus::Pending).await;
+        let weight = insert_order(&db, 11, 1, OrderStatus::WeightEntered).await;
+
+        let response = close_batch_handler(State(db.clone()), Path(1))
+            .await
+            .expect("close should succeed");
+        assert_eq!(response.0.status, Some(BatchStatus::Closed));
+        assert!(response.0.closed_at.is_some());
+
+        let pending_after = orders::Entity::find_by_id(pending.order_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending_after.status, OrderStatus::Expired);
+        assert!(pending_after.expired_at.is_some());
+        assert_eq!(pending_after.actual_weight, pending.actual_weight);
+
+        let weight_after = orders::Entity::find_by_id(weight.order_id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(weight_after.status, OrderStatus::WeightEntered);
+        assert_eq!(weight_after.weight_entered_at, weight.weight_entered_at);
+        assert!(weight_after.expired_at.is_none());
+
+        let pending_audits = audit_log::Entity::find()
+            .filter(audit_log::Column::OrderId.eq(pending.order_id))
+            .all(&db)
+            .await
+            .unwrap();
+        assert_eq!(pending_audits.len(), 1);
+        assert_eq!(pending_audits[0].actor_type, "system");
+        assert_eq!(pending_audits[0].actor_id, 0);
+        assert_eq!(pending_audits[0].action, "status_change");
+        assert_eq!(pending_audits[0].old_value.as_deref(), Some("PENDING"));
+        assert_eq!(pending_audits[0].new_value.as_deref(), Some("EXPIRED"));
+
+        let weight_audits = audit_log::Entity::find()
+            .filter(audit_log::Column::OrderId.eq(weight.order_id))
+            .all(&db)
+            .await
+            .unwrap();
+        assert!(weight_audits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_batch_rolls_back_when_expiry_audit_fails() {
+        let db = test_db().await;
+        insert_reference_rows(&db).await;
+        insert_batch(&db, 1, BatchStatus::Live, None).await;
+        insert_order(&db, 10, 1, OrderStatus::Pending).await;
+        db.execute(Statement::from_string(
+            DbBackend::Sqlite,
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'audit failure'); END",
+        ))
+        .await
+        .unwrap();
+
+        let result = close_batch_handler(State(db.clone()), Path(1)).await;
+        assert_eq!(result.map(|_| ()), Err(StatusCode::INTERNAL_SERVER_ERROR));
+
+        let batch_after = batches::Entity::find_by_id(1)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch_after.status, Some(BatchStatus::Live));
+        assert!(batch_after.closed_at.is_none());
+        let order_after = orders::Entity::find_by_id(10)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(order_after.status, OrderStatus::Pending);
+        assert!(order_after.expired_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn activate_batch_guards_against_reopening_a_closed_batch() {
+        let db = test_db().await;
+        insert_reference_rows(&db).await;
+        insert_batch(&db, 1, BatchStatus::Open, None).await;
+        let activated = activate_batch_handler(
+            State(db.clone()),
+            Path(1),
+            Json(ActivateBatchPayload {
+                avg_body_weight: Decimal::from(3),
+            }),
+        )
+        .await
+        .expect("open batch activation should succeed");
+        assert_eq!(activated.0.status, Some(BatchStatus::Live));
+        assert_eq!(activated.0.avg_body_weight, Some(Decimal::from(3)));
+
+        insert_batch(&db, 2, BatchStatus::Closed, Some(crate::handlers::test_support::ts())).await;
+        let stale = activate_batch_handler(
+            State(db.clone()),
+            Path(2),
+            Json(ActivateBatchPayload {
+                avg_body_weight: Decimal::from(4),
+            }),
+        )
+        .await;
+        assert_eq!(stale.map(|_| ()), Err(StatusCode::CONFLICT));
+        let batch_after = batches::Entity::find_by_id(2)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch_after.status, Some(BatchStatus::Closed));
+        assert_eq!(batch_after.avg_body_weight, Some(Decimal::from(2)));
+        assert!(batch_after.activated_at.is_none());
+    }
 }
