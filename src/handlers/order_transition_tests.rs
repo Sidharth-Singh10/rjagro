@@ -824,8 +824,9 @@ async fn competing_close_and_clear_weight_are_mutually_exclusive() {
         assert_eq!(order.actual_birds, None);
         assert!(order.weight_entered_at.is_none());
         assert!(sales.is_empty());
-        assert_eq!(audits.len(), 1);
+        assert_eq!(audits.len(), 2);
         assert_eq!(audits[0].action, "weight_cleared");
+        assert_eq!(audits[1].action, "birds_cleared");
         assert_eq!(audits[0].old_value.as_deref(), Some("5.00"));
         assert_eq!(audits[0].new_value, None);
         assert_eq!(summary_state(&db, fixture).await, baseline_summary);
@@ -1156,10 +1157,11 @@ async fn batch_close_and_clear_weight_never_leave_pending_on_closed_batch() {
     if clear_result.is_ok() {
         assert_eq!(order.status, OrderStatus::Expired);
         assert!(order.expired_at.is_some());
-        assert_eq!(audits.len(), 2);
+        assert_eq!(audits.len(), 3);
         assert_eq!(audits[0].action, "weight_cleared");
-        assert_eq!(audits[1].actor_type, "system");
-        assert_eq!(audits[1].new_value.as_deref(), Some("EXPIRED"));
+        assert_eq!(audits[1].action, "birds_cleared");
+        assert_eq!(audits[2].actor_type, "system");
+        assert_eq!(audits[2].new_value.as_deref(), Some("EXPIRED"));
     } else {
         assert_eq!(clear_result.err(), Some(StatusCode::CONFLICT));
         assert_eq!(order.status, OrderStatus::WeightEntered);

@@ -304,6 +304,17 @@ async fn clear_weight_in_txn(
         None,
     )
     .await?;
+    let old_birds = locked.order.actual_birds.map(|n| n.to_string());
+    write_audit(
+        txn,
+        order_id,
+        actor_id,
+        "birds_cleared",
+        Some("actual_birds"),
+        old_birds.as_deref(),
+        None,
+    )
+    .await?;
     if expiring {
         write_audit(
             txn,
@@ -687,7 +698,9 @@ pub async fn all_app_traders_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handlers::test_support::{insert_batch, insert_order, insert_reference_rows, test_db};
+    use crate::handlers::test_support::{
+        insert_batch, insert_order, insert_reference_rows, test_db,
+    };
 
     async fn audits_for(db: &DatabaseConnection, order_id: i32) -> Vec<audit_log::Model> {
         audit_log::Entity::find()
@@ -724,7 +737,13 @@ mod tests {
     async fn clear_weight_on_closed_batch_without_ack_returns_conflict_without_writes() {
         let db = test_db().await;
         insert_reference_rows(&db).await;
-        insert_batch(&db, 1, BatchStatus::Closed, Some(crate::handlers::test_support::ts())).await;
+        insert_batch(
+            &db,
+            1,
+            BatchStatus::Closed,
+            Some(crate::handlers::test_support::ts()),
+        )
+        .await;
         insert_order(&db, 10, 1, OrderStatus::WeightEntered).await;
 
         let result = clear_weight_handler(
@@ -755,7 +774,13 @@ mod tests {
     async fn clear_weight_on_closed_batch_with_ack_expires_and_clears_measurements() {
         let db = test_db().await;
         insert_reference_rows(&db).await;
-        insert_batch(&db, 1, BatchStatus::Closed, Some(crate::handlers::test_support::ts())).await;
+        insert_batch(
+            &db,
+            1,
+            BatchStatus::Closed,
+            Some(crate::handlers::test_support::ts()),
+        )
+        .await;
         insert_order(&db, 10, 1, OrderStatus::WeightEntered).await;
 
         let response = clear_weight_handler(
@@ -788,19 +813,24 @@ mod tests {
         assert!(order_after.expired_at.is_some());
 
         let audits = audits_for(&db, 10).await;
-        assert_eq!(audits.len(), 2);
+        assert_eq!(audits.len(), 3);
         assert_eq!(audits[0].action, "weight_cleared");
-        assert_eq!(audits[1].action, "status_change");
-        assert_eq!(audits[1].actor_type, "supervisor");
-        assert_eq!(audits[1].actor_id, 7);
-        assert_eq!(audits[1].field_changed.as_deref(), Some("status"));
-        assert_eq!(audits[1].old_value.as_deref(), Some("WEIGHT_ENTERED"));
-        assert_eq!(audits[1].new_value.as_deref(), Some("EXPIRED"));
+        assert_eq!(audits[1].action, "birds_cleared");
+        assert!(audits[1].old_value.is_some());
+        assert_eq!(audits[2].action, "status_change");
+        assert_eq!(audits[2].actor_type, "supervisor");
+        assert_eq!(audits[2].actor_id, 7);
+        assert_eq!(audits[2].field_changed.as_deref(), Some("status"));
+        assert_eq!(audits[2].old_value.as_deref(), Some("WEIGHT_ENTERED"));
+        assert_eq!(audits[2].new_value.as_deref(), Some("EXPIRED"));
     }
 
     #[tokio::test]
     async fn clear_weight_on_open_or_live_batch_returns_to_pending() {
-        for (idx, status) in [BatchStatus::Open, BatchStatus::Live].into_iter().enumerate() {
+        for (idx, status) in [BatchStatus::Open, BatchStatus::Live]
+            .into_iter()
+            .enumerate()
+        {
             let db = test_db().await;
             insert_reference_rows(&db).await;
             let batch_id = idx as i32 + 1;
@@ -816,7 +846,9 @@ mod tests {
                 State(db.clone()),
                 Path(order_id),
                 Extension("7".to_string()),
-                Query(ClearWeightQuery { confirm_expired: true }),
+                Query(ClearWeightQuery {
+                    confirm_expired: true,
+                }),
             )
             .await
             .expect("open/live clear should succeed")
@@ -835,8 +867,9 @@ mod tests {
             assert!(order_after.weight_entered_at.is_none());
             assert!(order_after.expired_at.is_none());
             let audits = audits_for(&db, order_id).await;
-            assert_eq!(audits.len(), 1);
+            assert_eq!(audits.len(), 2);
             assert_eq!(audits[0].action, "weight_cleared");
+            assert_eq!(audits[1].action, "birds_cleared");
         }
     }
 
@@ -844,7 +877,13 @@ mod tests {
     async fn enter_weight_on_closed_batch_is_blocked_without_writes() {
         let db = test_db().await;
         insert_reference_rows(&db).await;
-        insert_batch(&db, 1, BatchStatus::Closed, Some(crate::handlers::test_support::ts())).await;
+        insert_batch(
+            &db,
+            1,
+            BatchStatus::Closed,
+            Some(crate::handlers::test_support::ts()),
+        )
+        .await;
         insert_order(&db, 10, 1, OrderStatus::Pending).await;
 
         let result = enter_weight_handler(
@@ -874,7 +913,13 @@ mod tests {
     async fn reject_after_closure_race_rejects_stale_pending_decision() {
         let db = test_db().await;
         insert_reference_rows(&db).await;
-        insert_batch(&db, 1, BatchStatus::Closed, Some(crate::handlers::test_support::ts())).await;
+        insert_batch(
+            &db,
+            1,
+            BatchStatus::Closed,
+            Some(crate::handlers::test_support::ts()),
+        )
+        .await;
         insert_order(&db, 10, 1, OrderStatus::Expired).await;
 
         let result = reject_order_handler(
