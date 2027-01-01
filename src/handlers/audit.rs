@@ -42,6 +42,7 @@ pub async fn get_order_audit_log_handler(
     let logs = audit_log::Entity::find()
         .filter(audit_log::Column::OrderId.eq(order_id))
         .order_by_asc(audit_log::Column::CreatedAt)
+        .order_by_asc(audit_log::Column::AuditId)
         .all(&db)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;

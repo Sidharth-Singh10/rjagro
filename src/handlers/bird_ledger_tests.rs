@@ -518,7 +518,11 @@ async fn direct_sale_and_supervisor_close_share_the_live_stock_guard() {
         State(db.clone()),
         Path(1),
         Extension("5".to_string()),
+        Extension(entity::sea_orm_active_enums::UserRole::Supervisor),
         axum::Json(CloseOrderPayload {
+            expected_weight: dec("100"),
+            expected_birds: 3,
+            correction_reason: Some("Reweighed".into()),
             actual_weight: dec("100.00"),
             actual_birds: 3,
             entry_rate: dec("100.00"),
@@ -544,7 +548,11 @@ async fn direct_sale_and_supervisor_close_share_the_live_stock_guard() {
         State(db.clone()),
         Path(1),
         Extension("5".to_string()),
+        Extension(entity::sea_orm_active_enums::UserRole::Supervisor),
         axum::Json(CloseOrderPayload {
+            expected_weight: dec("100"),
+            expected_birds: 3,
+            correction_reason: Some("Reweighed".into()),
             actual_weight: dec("50.00"),
             actual_birds: 2,
             entry_rate: dec("100.00"),

@@ -999,6 +999,9 @@ pub struct ClearWeightQuery {
 
 #[derive(Deserialize)]
 pub struct CloseOrderPayload {
+    pub expected_weight: Decimal,
+    pub expected_birds: i32,
+    pub correction_reason: Option<String>,
     pub actual_weight: Decimal,
     pub actual_birds: i32,
     pub entry_rate: Decimal,

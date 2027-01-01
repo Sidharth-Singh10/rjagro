@@ -282,6 +282,139 @@ async fn balance(db: &DatabaseConnection, account_id: i32) -> Decimal {
 }
 
 #[tokio::test]
+async fn close_checks_originals_and_requires_a_reason_only_for_numeric_changes() {
+    use axum::http::StatusCode;
+    let db = test_db().await;
+    seed_base(&db).await;
+    let submit = |weight, birds, expected_weight, expected_birds, reason: Option<&str>| {
+        close_order_handler(
+            State(db.clone()),
+            Path(1),
+            Extension("5".into()),
+            Extension(UserRole::Supervisor),
+            axum::Json(CloseOrderPayload {
+                actual_weight: dec(weight),
+                actual_birds: birds,
+                expected_weight: dec(expected_weight),
+                expected_birds,
+                entry_rate: dec("10"),
+                correction_reason: reason.map(str::to_owned),
+            }),
+        )
+    };
+    for (weight, birds, reason) in [("99", 10, None), ("100", 9, Some("  ")), ("99", 9, None)] {
+        assert_eq!(
+            submit(weight, birds, "100", 10, reason).await.unwrap_err(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for (weight, birds) in [("99", 10), ("100", 9)] {
+        assert_eq!(
+            submit("98", 8, weight, birds, Some("Recheck"))
+                .await
+                .unwrap_err(),
+            StatusCode::CONFLICT
+        );
+    }
+    assert!(audit_log::Entity::find().all(&db).await.unwrap().is_empty());
+    assert!(batch_sales::Entity::find()
+        .all(&db)
+        .await
+        .unwrap()
+        .is_empty());
+    let _ = submit("100.000", 10, "100.0", 10, None).await.unwrap();
+    let audit = audit_log::Entity::find().all(&db).await.unwrap();
+    assert_eq!(audit.len(), 2);
+    assert!(audit
+        .iter()
+        .all(|a| matches!(a.action.as_str(), "rate_set" | "order_closed")));
+}
+
+#[tokio::test]
+async fn credit_exception_cannot_substitute_approval_for_correction_reason() {
+    use axum::http::StatusCode;
+    let db = test_db().await;
+    seed_base(&db).await;
+    let submit = |role| {
+        super::supervisor_app::approve_close(
+            State(db.clone()),
+            Path(1),
+            Extension("5".into()),
+            Extension(role),
+            axum::Json(super::credit_limit::Approval {
+                sale: CloseOrderPayload {
+                    expected_weight: dec("100"),
+                    expected_birds: 10,
+                    actual_weight: dec("100"),
+                    actual_birds: 9,
+                    entry_rate: dec("600"),
+                    correction_reason: None,
+                },
+                reason: "Credit extension approved".into(),
+                expected_limit: dec("50000"),
+                expected_balance: dec("0"),
+            }),
+        )
+    };
+    assert_eq!(
+        submit(UserRole::Supervisor).await.unwrap_err(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        submit(UserRole::Admin).await.unwrap_err(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(audit_log::Entity::find().all(&db).await.unwrap().is_empty());
+    assert!(batch_sales::Entity::find()
+        .all(&db)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn close_records_both_measurements_and_authenticated_admin_on_ordinary_close() {
+    let db = test_db().await;
+    seed_base(&db).await;
+    db.execute_unprepared("UPDATE users SET role='admin' WHERE user_id=5")
+        .await
+        .unwrap();
+    let result = close_order_handler(
+        State(db.clone()),
+        Path(1),
+        Extension("5".into()),
+        Extension(UserRole::Admin),
+        axum::Json(CloseOrderPayload {
+            expected_weight: dec("100"),
+            expected_birds: 10,
+            actual_weight: dec("95.5"),
+            actual_birds: 9,
+            entry_rate: dec("10"),
+            correction_reason: Some("  Scale and count checked  ".into()),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.0.total_amount, Some(dec("955")));
+    let audit = audit_log::Entity::find().all(&db).await.unwrap();
+    assert_eq!(audit.len(), 4);
+    assert!(audit
+        .iter()
+        .all(|a| a.actor_id == 5 && a.actor_type == "admin"));
+    let change = audit
+        .iter()
+        .find(|a| a.action == "measurements_corrected")
+        .unwrap();
+    assert_eq!(change.old_value.as_deref(), Some("100 kg, 10 birds"));
+    assert_eq!(change.new_value.as_deref(), Some("95.5 kg, 9 birds"));
+    let reason = audit
+        .iter()
+        .find(|a| a.action == "correction_reason")
+        .unwrap();
+    assert_eq!(reason.new_value.as_deref(), Some("Scale and count checked"));
+}
+
+#[tokio::test]
 async fn supervisor_close_posts_receivable_to_110_and_108_and_never_duplicates_due() {
     let db = test_db().await;
     seed_base(&db).await;
@@ -290,7 +423,11 @@ async fn supervisor_close_posts_receivable_to_110_and_108_and_never_duplicates_d
         State(db.clone()),
         Path(1),
         Extension("5".to_string()),
+        Extension(UserRole::Supervisor),
         axum::Json(CloseOrderPayload {
+            expected_weight: dec("100"),
+            expected_birds: 10,
+            correction_reason: Some("Reweighed".into()),
             actual_weight: dec("100.50"),
             actual_birds: 10,
             entry_rate: dec("123.45"),
@@ -364,7 +501,11 @@ async fn supervisor_close_posts_receivable_to_110_and_108_and_never_duplicates_d
         State(db.clone()),
         Path(1),
         Extension("5".to_string()),
+        Extension(UserRole::Supervisor),
         axum::Json(CloseOrderPayload {
+            expected_weight: dec("100"),
+            expected_birds: 10,
+            correction_reason: Some("Reweighed".into()),
             actual_weight: dec("100.50"),
             actual_birds: 10,
             entry_rate: dec("123.45"),
@@ -400,14 +541,21 @@ async fn supervisor_close_rolls_back_order_sale_and_journal_on_failure() {
         State(db.clone()),
         Path(1),
         Extension("5".to_string()),
+        Extension(UserRole::Supervisor),
         axum::Json(CloseOrderPayload {
+            expected_weight: dec("100"),
+            expected_birds: 10,
+            correction_reason: Some("Reweighed".into()),
             actual_weight: dec("50.00"),
             actual_birds: 5,
             entry_rate: dec("100.00"),
         }),
     )
     .await;
-    assert!(result.is_err());
+    assert_eq!(
+        result.unwrap_err(),
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
 
     let order = orders::Entity::find_by_id(1)
         .one(&db)
@@ -415,6 +563,8 @@ async fn supervisor_close_rolls_back_order_sale_and_journal_on_failure() {
         .unwrap()
         .unwrap();
     assert_eq!(order.status, OrderStatus::WeightEntered);
+    assert_eq!(order.actual_weight, Some(dec("100")));
+    assert_eq!(order.actual_birds, Some(10));
     assert_eq!(order.total_amount, None);
     assert!(batch_sales::Entity::find()
         .all(&db)
@@ -760,7 +910,11 @@ async fn close_and_weigh_reject_measurements_with_more_than_two_meaningful_decim
         State(db.clone()),
         Path(1),
         Extension("5".to_string()),
+        Extension(UserRole::Supervisor),
         axum::Json(CloseOrderPayload {
+            expected_weight: dec("100"),
+            expected_birds: 10,
+            correction_reason: Some("Reweighed".into()),
             actual_weight: dec("100.505"),
             actual_birds: 10,
             entry_rate: dec("100.00"),
@@ -774,7 +928,11 @@ async fn close_and_weigh_reject_measurements_with_more_than_two_meaningful_decim
         State(db.clone()),
         Path(1),
         Extension("5".to_string()),
+        Extension(UserRole::Supervisor),
         axum::Json(CloseOrderPayload {
+            expected_weight: dec("100"),
+            expected_birds: 10,
+            correction_reason: Some("Reweighed".into()),
             actual_weight: dec("100.50"),
             actual_birds: 10,
             entry_rate: dec("100.005"),
@@ -820,7 +978,11 @@ async fn close_and_weigh_reject_measurements_with_more_than_two_meaningful_decim
         State(db.clone()),
         Path(1),
         Extension("5".to_string()),
+        Extension(UserRole::Supervisor),
         axum::Json(CloseOrderPayload {
+            expected_weight: dec("100"),
+            expected_birds: 10,
+            correction_reason: Some("Reweighed".into()),
             actual_weight: dec("100.500"),
             actual_birds: 10,
             entry_rate: dec("123.450"),

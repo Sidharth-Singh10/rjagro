@@ -477,6 +477,9 @@ where
 
 fn close_payload(weight: &str, birds: i32, rate: &str) -> CloseOrderPayload {
     CloseOrderPayload {
+        expected_weight: dec("5"),
+        expected_birds: 2,
+        correction_reason: Some("Reweighed".into()),
         actual_weight: dec(weight),
         actual_birds: birds,
         entry_rate: dec(rate),
@@ -514,6 +517,7 @@ async fn credit_limit_serializes_different_batches_and_audits_only_approved_sale
             State(db.clone()),
             Path(a.order_id.unwrap()),
             Extension(a.supervisor_id.to_string()),
+            Extension(UserRole::Supervisor),
             Json(close_payload("10", 5, "10")),
         )
     };
@@ -595,6 +599,7 @@ async fn credit_limit_serializes_different_batches_and_audits_only_approved_sale
             State(db.clone()),
             Path(a.order_id.unwrap()),
             Extension(admin.to_string()),
+            Extension(UserRole::Admin),
             Json(Approval {
                 sale: close_payload("10", 5, "10"),
                 reason: "Approved shipment".into(),
@@ -605,6 +610,17 @@ async fn credit_limit_serializes_different_batches_and_audits_only_approved_sale
         .await
         .unwrap();
     }
+    let audit = audits_for(&db, a.order_id.unwrap()).await;
+    assert_eq!(audit.len(), 4);
+    assert_eq!(
+        audit[2].actor_type,
+        if order_won { "supervisor" } else { "admin" }
+    );
+    assert_eq!(
+        audit[2].actor_id,
+        if order_won { a.supervisor_id } else { admin }
+    );
+    assert_eq!(audit[3].new_value.as_deref(), Some("Reweighed"));
     let approvals = query_i32(
         &db,
         "SELECT count(*)::int AS id FROM credit_limit_overrides
@@ -679,6 +695,7 @@ async fn direct_sale_and_supervisor_close_cannot_oversell_without_summary() {
                 State(b),
                 Path(order_id),
                 Extension(f.supervisor_id.to_string()),
+                Extension(UserRole::Supervisor),
                 Json(close_payload("110", 60, "10")),
             )
             .await
@@ -737,6 +754,7 @@ async fn concurrent_close_posts_financials_once_and_links_order() {
                 State(db1),
                 Path(order_id),
                 Extension(actor1),
+                Extension(UserRole::Supervisor),
                 Json(close_payload("10.00", 5, "20.00")),
             )
             .await
@@ -746,6 +764,7 @@ async fn concurrent_close_posts_financials_once_and_links_order() {
                 State(db2),
                 Path(order_id),
                 Extension(actor2),
+                Extension(UserRole::Supervisor),
                 Json(close_payload("12.00", 3, "15.00")),
             )
             .await
@@ -843,7 +862,9 @@ async fn concurrent_close_posts_financials_once_and_links_order() {
     );
 
     let audits = audits_for(&db, order_id).await;
-    assert_eq!(audits.len(), 2, "no duplicate audits from the losing close");
+    assert_eq!(audits.len(), 4, "no duplicate audits from the losing close");
+    assert_eq!(audits[2].action, "measurements_corrected");
+    assert_eq!(audits[3].action, "correction_reason");
     assert_eq!(audits[0].action, "rate_set");
     assert_eq!(audits[0].field_changed.as_deref(), Some("entry_rate"));
     assert_eq!(audits[0].old_value, None);
@@ -880,6 +901,7 @@ async fn competing_close_and_reject_leave_consistent_financials() {
                 State(db1),
                 Path(order_id),
                 Extension(actor),
+                Extension(UserRole::Supervisor),
                 Json(close_payload("9.00", 3, "10.00")),
             )
             .await
@@ -927,7 +949,9 @@ async fn competing_close_and_reject_leave_consistent_financials() {
         assert_eq!(cash_delta, Decimal::ZERO);
         assert_eq!(receivable_delta, dec("90.00"));
         assert_eq!(revenue_delta, dec("90.00"));
-        assert_eq!(audits.len(), 2);
+        assert_eq!(audits.len(), 4);
+        assert_eq!(audits[2].action, "measurements_corrected");
+        assert_eq!(audits[3].action, "correction_reason");
     } else {
         assert_eq!(close_result.err(), Some(StatusCode::CONFLICT));
         assert_eq!(order.status, OrderStatus::RejectedBySupervisor);
@@ -977,6 +1001,7 @@ async fn competing_close_and_clear_weight_are_mutually_exclusive() {
                 State(db1),
                 Path(order_id),
                 Extension(actor),
+                Extension(UserRole::Supervisor),
                 Json(close_payload("8.00", 2, "25.00")),
             )
             .await
@@ -1014,7 +1039,9 @@ async fn competing_close_and_clear_weight_are_mutually_exclusive() {
         assert_eq!(clear_result.err(), Some(StatusCode::CONFLICT));
         assert_eq!(order.status, OrderStatus::Confirmed);
         assert_eq!(sales.len(), 1);
-        assert_eq!(audits.len(), 2);
+        assert_eq!(audits.len(), 4);
+        assert_eq!(audits[2].action, "measurements_corrected");
+        assert_eq!(audits[3].action, "correction_reason");
         assert_eq!(audits[0].action, "rate_set");
         assert_eq!(audits[1].action, "order_closed");
         assert_eq!(
@@ -1492,6 +1519,7 @@ async fn concurrent_close_and_collection_keep_receivable_lock_order() {
                 State(db1),
                 Path(order_id),
                 Extension(supervisor),
+                Extension(UserRole::Supervisor),
                 Json(close_payload("10.00", 5, "20.00")),
             )
             .await
@@ -1670,6 +1698,7 @@ async fn order_link_is_only_set_on_supervisor_close_and_is_unique() {
         State(db.clone()),
         Path(order_id),
         Extension(fixture.supervisor_id.to_string()),
+        Extension(UserRole::Supervisor),
         Json(close_payload("10.00", 5, "20.00")),
     )
     .await;

@@ -23,7 +23,7 @@ use axum::{
     Json,
 };
 use chrono::Utc;
-use entity::sea_orm_active_enums::{BatchStatus, OrderStatus, PaymentType};
+use entity::sea_orm_active_enums::{BatchStatus, OrderStatus, PaymentType, UserRole};
 use entity::{app_traders, audit_log, batch_sales, batches, farms, orders};
 use sea_orm::prelude::Decimal;
 use sea_orm::{
@@ -382,7 +382,7 @@ pub async fn confirm_queue_handler(
 async fn close_order_in_txn(
     txn: &DatabaseTransaction,
     order_id: i32,
-    actor_id: i32,
+    actor: (i32, &str),
     payload: &CloseOrderPayload,
     approval: Option<Exception>,
 ) -> Result<orders::Model, StatusCode> {
@@ -392,6 +392,27 @@ async fn close_order_in_txn(
         lock_order_for_transition(txn, order_id, None, BatchTransitionLock::Exclusive).await?;
     let order = locked.order;
     ensure_order_status(&order, &[OrderStatus::WeightEntered])?;
+    let actor_id = actor.0;
+    // A clear and re-entry can leave the same status with different measurements.
+    let (Some(weight), Some(birds)) = (order.actual_weight, order.actual_birds) else {
+        return Err(StatusCode::CONFLICT);
+    };
+    if weight != payload.expected_weight || birds != payload.expected_birds {
+        return Err(StatusCode::CONFLICT);
+    }
+    let correction = if weight != payload.actual_weight || birds != payload.actual_birds {
+        let reason = payload
+            .correction_reason
+            .as_deref()
+            .unwrap_or_default()
+            .trim();
+        if !(1..=500).contains(&reason.chars().count()) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Some(reason)
+    } else {
+        None
+    };
 
     // Money is stored with 2-decimal precision in orders, receipts, journals and
     // account balances; round once and reuse the same amount everywhere.
@@ -419,14 +440,6 @@ async fn close_order_in_txn(
     let updated =
         update_order_conditionally(txn, order_id, OrderStatus::WeightEntered, changes).await?;
 
-    let actor = (
-        actor_id,
-        if approval.is_some() {
-            "admin"
-        } else {
-            "supervisor"
-        },
-    );
     write_audit(
         txn,
         order_id,
@@ -447,6 +460,30 @@ async fn close_order_in_txn(
         Some(&order_status_str(OrderStatus::Confirmed)),
     )
     .await?;
+    if let Some(reason) = correction {
+        let measurements =
+            |kg: Decimal, count: i32| format!("{} kg, {count} birds", kg.normalize());
+        write_audit(
+            txn,
+            order_id,
+            actor,
+            "measurements_corrected",
+            Some("measurements"),
+            Some(&measurements(weight, birds)),
+            Some(&measurements(payload.actual_weight, payload.actual_birds)),
+        )
+        .await?;
+        write_audit(
+            txn,
+            order_id,
+            actor,
+            "correction_reason",
+            Some("reason"),
+            None,
+            Some(reason),
+        )
+        .await?;
+    }
 
     // Append a row to batch_sales for this closed order. Every supervisor close
     // is a credit sale: Dr receivable 110 / Cr revenue 108, never cash.
@@ -527,29 +564,40 @@ pub async fn close_order_handler(
     State(db): State<DatabaseConnection>,
     Path(order_id): Path<i32>,
     Extension(sub): Extension<String>,
+    Extension(role): Extension<UserRole>,
     Json(payload): Json<CloseOrderPayload>,
 ) -> Result<Json<OrderResponse>, StatusCode> {
-    close(db, order_id, sub, payload, None).await
+    close(db, order_id, sub, role, payload, None).await
 }
 
 pub async fn approve_close(
     State(db): State<DatabaseConnection>,
     Path(order_id): Path<i32>,
     Extension(sub): Extension<String>,
+    Extension(role): Extension<UserRole>,
     Json(request): Json<Approval<CloseOrderPayload>>,
 ) -> Result<Json<OrderResponse>, StatusCode> {
+    if role != UserRole::Admin {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let (sale, approval) = request.split()?;
-    close(db, order_id, sub, sale, Some(approval)).await
+    close(db, order_id, sub, role, sale, Some(approval)).await
 }
 
 async fn close(
     db: DatabaseConnection,
     order_id: i32,
     sub: String,
+    role: UserRole,
     payload: CloseOrderPayload,
     approval: Option<Exception>,
 ) -> Result<Json<OrderResponse>, StatusCode> {
     let actor_id = supervisor_id_from_sub(&sub)?;
+    let actor_type = match role {
+        UserRole::Admin => "admin",
+        UserRole::Supervisor => "supervisor",
+        _ => return Err(StatusCode::FORBIDDEN),
+    };
     if payload.actual_weight <= Decimal::ZERO
         || payload.actual_birds <= 0
         || payload.entry_rate < Decimal::ZERO
@@ -564,7 +612,15 @@ async fn close(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let updated = match close_order_in_txn(&txn, order_id, actor_id, &payload, approval).await {
+    let updated = match close_order_in_txn(
+        &txn,
+        order_id,
+        (actor_id, actor_type),
+        &payload,
+        approval,
+    )
+    .await
+    {
         Ok(order) => order,
         Err(status) => {
             let _ = txn.rollback().await;
