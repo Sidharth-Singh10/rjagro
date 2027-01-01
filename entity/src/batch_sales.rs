@@ -14,6 +14,10 @@ pub struct Model {
     pub trader_id: i32,
     pub app_trader_id: Option<i32>,
     pub order_id: Option<i32>,
+    /// Explicit writer provenance for new sales: "DIRECT" or "ORDER".
+    /// NULL marks pre-cutover/historical rows that cannot be safely voided
+    /// without reconciliation.
+    pub sale_origin: Option<String>,
     pub avg_weight: Decimal,
     pub rate: Decimal,
     pub quantity: Decimal,

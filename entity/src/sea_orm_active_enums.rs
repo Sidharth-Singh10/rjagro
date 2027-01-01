@@ -180,6 +180,8 @@ pub enum OrderStatus {
     RejectedBySupervisor,
     #[sea_orm(string_value = "EXPIRED")]
     Expired,
+    #[sea_orm(string_value = "REVERSED")]
+    Reversed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
@@ -189,6 +191,8 @@ pub enum LedgerEntryType {
     Debit,
     #[sea_orm(string_value = "payment")]
     Payment,
+    #[sea_orm(string_value = "reversal")]
+    Reversal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]

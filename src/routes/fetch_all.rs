@@ -7,6 +7,7 @@ use crate::{
         allocation_batch_costs_handler, allocation_category_totals_handler, allocation_fcr_handler,
         batch_feed_lines_handler, feed_summary_handler,
     },
+    handlers::batch_sales::get_batch_sale_voids_handler,
     handlers::fetch_all::{
         get_all_farmer_commission_history_handler, get_batch_allocation_lines_handler,
         get_batch_allocation_lines_paginated_handler, get_batch_allocations_handler,
@@ -27,6 +28,7 @@ use crate::{
         get_all_other_expenses_handler, get_other_expenses_paginated_handler,
         get_other_expenses_summary_handler,
     },
+    handlers::bird_ledger::get_all_batch_bird_movements_handler,
     handlers::metrics::get_metric_snapshots_handler,
     handlers::purchase_orders::get_purchase_orders,
 };
@@ -40,6 +42,7 @@ pub fn fetch_all() -> Router<DatabaseConnection> {
         .route("/stock_receipts", get(get_stock_receipts_handler))
         .route("/ledger_accounts", get(get_ledger_accounts_handler))
         .route("/batch_sales", get(get_batch_sales_handler))
+        .route("/batch_sale_voids", get(get_batch_sale_voids_handler))
         .route(
             "/batch_closure_summary",
             get(get_batch_closure_summary_handler),
@@ -64,6 +67,7 @@ pub fn fetch_all() -> Router<DatabaseConnection> {
         .route("/suppliers", get(get_suppliers_handler))
         .route("/bird_count_history", get(get_bird_count_history_handler))
         .route("/bird_sell_history", get(get_bird_sell_history_handler))
+        .route("/batch_bird_movements", get(get_all_batch_bird_movements_handler))
         .route("/items", get(get_items_handler))
         .route("/inventory", get(get_inventory_handler))
         .route("/inventory_movements", get(get_inventory_movements_handler))
