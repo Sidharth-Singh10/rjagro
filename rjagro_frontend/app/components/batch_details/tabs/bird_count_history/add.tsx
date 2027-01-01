@@ -64,7 +64,7 @@ const AddBirdCountModal: React.FC<AddBirdCountModalProps> = ({
         const payload: BirdCountHistoryPayload = {
             batch_id: formState.batch_id,
             record_date: formState.record_date,
-            deaths: Number(formState.deaths),
+            deaths: 0,
             additions: Number(formState.additions),
             notes: formState.notes || "",
         };
@@ -82,8 +82,8 @@ const AddBirdCountModal: React.FC<AddBirdCountModalProps> = ({
                 {/* Modal Header */}
                 <div className="bg-gray-50 border-b border-gray-100 p-6 flex items-center justify-between sticky top-0 z-10 backdrop-blur-md">
                     <div>
-                        <h3 className="text-xl font-bold text-gray-900">Add Bird Count Record</h3>
-                        <p className="text-sm text-gray-500 mt-0.5">Enter daily mortality or additions for batch #{batchId}</p>
+                        <h3 className="text-xl font-bold text-gray-900">Add birds to batch #{batchId}</h3>
+                        <p className="text-sm text-gray-500 mt-0.5">Record mortality in the supervisor app under Visits.</p>
                     </div>
                     <button
                         onClick={onClose}
@@ -116,20 +116,6 @@ const AddBirdCountModal: React.FC<AddBirdCountModalProps> = ({
                     {/* Divider */}
                     <div className="col-span-full h-px bg-gray-100 my-2"></div>
 
-                    {/* Deaths */}
-                    <div>
-                        <FieldLabel required>Deaths</FieldLabel>
-                        <input
-                            type="number"
-                            value={formState.deaths}
-                            onChange={(e) => setFormState({ ...formState, deaths: Number(e.target.value) })}
-                            className={inputBaseClasses}
-                            placeholder="0"
-                            min="0"
-                        />
-                        <p className="text-xs text-gray-500 mt-1">Number of birds died</p>
-                    </div>
-
                     {/* Additions */}
                     <div>
                         <FieldLabel required>Additions</FieldLabel>
@@ -139,7 +125,7 @@ const AddBirdCountModal: React.FC<AddBirdCountModalProps> = ({
                             onChange={(e) => setFormState({ ...formState, additions: Number(e.target.value) })}
                             className={inputBaseClasses}
                             placeholder="0"
-                            min="0"
+                            min="1"
                         />
                         <p className="text-xs text-gray-500 mt-1">New birds added (if any)</p>
                     </div>
@@ -151,7 +137,7 @@ const AddBirdCountModal: React.FC<AddBirdCountModalProps> = ({
                             value={formState.notes}
                             onChange={(e) => setFormState({ ...formState, notes: e.target.value })}
                             className={`${inputBaseClasses} min-h-[100px] resize-y`}
-                            placeholder="Enter any observations, reasons for mortality, etc."
+                            placeholder="Reason for adding birds"
                         />
                     </div>
                 </div>
@@ -166,7 +152,7 @@ const AddBirdCountModal: React.FC<AddBirdCountModalProps> = ({
                     </button>
                     <button
                         onClick={handleSubmit}
-                        disabled={isSubmitting}
+                        disabled={isSubmitting || !Number.isInteger(formState.additions) || formState.additions < 1}
                         className={`flex items-center gap-2 px-6 py-2.5 bg-green-600 text-white rounded-lg hover:bg-green-700 focus:ring-4 focus:ring-green-500/30 transition-all duration-200 font-medium text-sm shadow-md ${
                             isSubmitting ? "opacity-70 cursor-not-allowed" : ""
                         }`}

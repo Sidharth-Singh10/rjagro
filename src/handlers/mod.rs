@@ -30,6 +30,7 @@ pub mod trader_app;
 pub mod trader_ledger;
 pub mod traders;
 pub mod visibility;
+pub mod visits;
 
 pub mod payment_idempotency;
 pub mod credit_limit;

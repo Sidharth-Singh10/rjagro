@@ -2,7 +2,10 @@ use axum::extract::{Extension, Path, State};
 use chrono::Utc;
 use entity::bird_count_history;
 use reqwest::StatusCode;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set, TransactionTrait};
+use sea_orm::{
+    ActiveModelTrait, ConnectionTrait, DatabaseConnection, DbBackend, EntityTrait, Set, Statement,
+    TransactionTrait,
+};
 
 use crate::handlers::bird_ledger::{
     apply_bird_movement, lock_reconciled_batch, reverse_if_ledgered, BirdLedgerError,
@@ -36,6 +39,21 @@ pub async fn create_bird_count_history(
             _ => StatusCode::BAD_REQUEST,
         })?;
 
+    // Visits owns mortality on recorded dates. Keep the office additions path.
+    if payload.deaths > 0
+        && txn.get_database_backend() == DbBackend::Postgres
+        && txn
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT 1 FROM batch_daily_records WHERE batch_id=$1 AND record_date=$2",
+                [payload.batch_id.into(), payload.record_date.into()],
+            ))
+            .await
+            .map_err(internal_error("check visit date"))?
+            .is_some()
+    {
+        return Err(StatusCode::CONFLICT);
+    }
     // Insert the log row first so the ledger movements can point at it.
     let new_record = bird_count_history::ActiveModel {
         batch_id: Set(payload.batch_id),
@@ -141,6 +159,19 @@ pub async fn delete_bird_count_history(
         .map_err(internal_error("fetch bird_count_history"))?
         .ok_or(reqwest::StatusCode::NOT_FOUND)?;
 
+    if txn.get_database_backend() == DbBackend::Postgres
+        && txn
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT 1 FROM batch_daily_records WHERE mortality_id=$1",
+                [record_id.into()],
+            ))
+            .await
+            .map_err(internal_error("check visit mortality"))?
+            .is_some()
+    {
+        return Err(StatusCode::CONFLICT);
+    }
     // Manual history rows have their own ledger movement(s) and reverse all of
     // them once. Auto-generated allocation history rows do not (their movement
     // lives on the allocation), and legacy rows predating the ledger are

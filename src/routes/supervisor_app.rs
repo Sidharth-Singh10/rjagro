@@ -12,7 +12,11 @@ use crate::handlers::supervisor_app::{
 };
 
 pub fn supervisor_app_routes() -> Router<DatabaseConnection> {
+    use crate::handlers::visits;
     Router::new()
+        .route("/visits", get(visits::list))
+        .route("/visits/{id}", get(visits::detail).post(visits::save))
+        .route("/visits/{id}/feed", post(visits::request_feed))
         .route("/batches", get(supervisor_batches_handler))
         .route("/batches/{id}/pending-orders", get(pending_orders_handler))
         .route("/traders", get(all_app_traders_handler))

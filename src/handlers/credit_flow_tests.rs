@@ -1200,7 +1200,7 @@ CREATE INDEX idx_payment_idempotency_actor_trader_created
     ON payment_idempotency_keys (actor_id, trader_id, created_at);
 "#;
 
-struct TempPostgres {
+pub(super) struct TempPostgres {
     dir: std::path::PathBuf,
 }
 
@@ -1219,7 +1219,7 @@ impl Drop for TempPostgres {
     }
 }
 
-fn start_temp_postgres() -> Option<(String, TempPostgres)> {
+pub(super) fn start_temp_postgres() -> Option<(String, TempPostgres)> {
     // Running initdb/postgres as root is refused by PostgreSQL.
     if let Ok(out) = std::process::Command::new("id").arg("-u").output() {
         if String::from_utf8_lossy(&out.stdout).trim() == "0" {
