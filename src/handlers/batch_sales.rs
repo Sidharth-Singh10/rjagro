@@ -1,6 +1,6 @@
-use crate::consts::CASH_ACCOUNT_ID;
 use crate::consts::RECEIVABLE_ACCOUNT_ID;
 use crate::consts::REVENUE_ACCOUNT_ID;
+use crate::consts::{CASH_ACCOUNT_ID, CUSTOMER_ADVANCES_ACCOUNT_ID};
 use crate::handlers::bird_ledger::{
     apply_bird_movement, lock_reconciled_batch, reverse_if_ledgered, BirdLedgerError,
     BirdMovementInput, BirdMovementKind,
@@ -128,42 +128,46 @@ async fn sell(
     // When the sale is made to an app trader (mobile-app user), resolve the
     // legacy trader via linked_trader_id (batch_sales.trader_id FKs to
     // `traders`). The app trader id is recorded separately for attribution.
-    let (trader_id, app_trader_id) = if let Some(app_trader_id) = payload.app_trader_id {
-        let app_trader = if payload.payment_type == PaymentType::Receivable {
-            credit_limit::check(&txn, app_trader_id, computed_value, approval.as_ref()).await?
+    let (trader_id, app_trader_id, advance_applied) =
+        if let Some(app_trader_id) = payload.app_trader_id {
+            let (app_trader, applied) = if payload.payment_type == PaymentType::Receivable {
+                credit_limit::check(&txn, app_trader_id, computed_value, approval.as_ref()).await?
+            } else {
+                (
+                    app_traders::Entity::find_by_id(app_trader_id)
+                        .one(&txn)
+                        .await
+                        .map_err(|err| {
+                            eprintln!("Failed to fetch app trader {}: {:?}", app_trader_id, err);
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        })?
+                        .ok_or_else(|| {
+                            eprintln!("App trader {} not found", app_trader_id);
+                            StatusCode::NOT_FOUND
+                        })?,
+                    Decimal::ZERO,
+                )
+            };
+            let linked = app_trader.linked_trader_id.ok_or_else(|| {
+                eprintln!("App trader {} has no linked legacy trader", app_trader_id);
+                StatusCode::BAD_REQUEST
+            })?;
+            (linked, Some(app_trader_id), applied)
         } else {
-            app_traders::Entity::find_by_id(app_trader_id)
-                .one(&txn)
-                .await
-                .map_err(|err| {
-                    eprintln!("Failed to fetch app trader {}: {:?}", app_trader_id, err);
-                    StatusCode::INTERNAL_SERVER_ERROR
-                })?
-                .ok_or_else(|| {
-                    eprintln!("App trader {} not found", app_trader_id);
-                    StatusCode::NOT_FOUND
-                })?
+            // A linked customer cannot bypass their ceiling via the legacy selector.
+            if payload.payment_type == PaymentType::Receivable
+                && app_traders::Entity::find()
+                    .filter(app_traders::Column::LinkedTraderId.eq(payload.trader_id))
+                    .filter(app_traders::Column::CreditLimit.is_not_null())
+                    .one(&txn)
+                    .await
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                    .is_some()
+            {
+                return Err(StatusCode::CONFLICT);
+            }
+            (payload.trader_id, None, Decimal::ZERO)
         };
-        let linked = app_trader.linked_trader_id.ok_or_else(|| {
-            eprintln!("App trader {} has no linked legacy trader", app_trader_id);
-            StatusCode::BAD_REQUEST
-        })?;
-        (linked, Some(app_trader_id))
-    } else {
-        // A linked customer cannot bypass their ceiling via the legacy selector.
-        if payload.payment_type == PaymentType::Receivable
-            && app_traders::Entity::find()
-                .filter(app_traders::Column::LinkedTraderId.eq(payload.trader_id))
-                .filter(app_traders::Column::CreditLimit.is_not_null())
-                .one(&txn)
-                .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-                .is_some()
-        {
-            return Err(StatusCode::CONFLICT);
-        }
-        (payload.trader_id, None)
-    };
 
     let new_sale = batch_sales::ActiveModel {
         item_code: Set(payload.item_code),
@@ -240,7 +244,8 @@ async fn sell(
         }
     }
 
-    if let Err(err_status) = insert_batch_sales_ledger_entries(&txn, &inserted_sale, actor_id).await
+    if let Err(err_status) =
+        insert_batch_sales_ledger_entries(&txn, &inserted_sale, actor_id, advance_applied).await
     {
         eprintln!("Failed to insert ledger entries for sale: {:?}", err_status);
         txn.rollback().await.ok();
@@ -307,6 +312,7 @@ pub async fn insert_batch_sales_ledger_entries<C: TransactionTrait + sea_orm::Co
     txn: &C,
     sale: &batch_sales::Model,
     created_by: i32,
+    advance_applied: Decimal,
 ) -> Result<(), StatusCode> {
     let txn_group_id = Uuid::new_v4();
     let sale_value: Decimal = sale.value;
@@ -380,7 +386,60 @@ pub async fn insert_batch_sales_ledger_entries<C: TransactionTrait + sea_orm::Co
     )
     .await?;
 
-    Ok(())
+    post_advance_transfer(
+        txn,
+        advance_applied,
+        sale.id,
+        txn_group_id,
+        txn_date,
+        created_by,
+        false,
+    )
+    .await
+}
+
+// Preserve the immutable gross sale / exact inverse pair. The allocation has
+// its own reference in the same group, so a later void can use today's debt.
+async fn post_advance_transfer<C: TransactionTrait + ConnectionTrait>(
+    txn: &C,
+    amount: Decimal,
+    id: i32,
+    group: Uuid,
+    date: chrono::NaiveDate,
+    actor: i32,
+    void: bool,
+) -> Result<(), StatusCode> {
+    if amount.is_zero() {
+        return Ok(());
+    }
+    let (reference, note) = if void {
+        ("batch_void_advances", "Restore advance on void")
+    } else {
+        ("batch_sale_advances", "Apply advance to sale")
+    };
+    let changes = vec![
+        (RECEIVABLE_ACCOUNT_ID, amount, void),
+        (CUSTOMER_ADVANCES_ACCOUNT_ID, amount, !void),
+    ];
+    for &(account, _, debit) in &changes {
+        ledger_entries::ActiveModel {
+            account_id: Set(account),
+            debit: Set(debit.then_some(amount)),
+            credit: Set((!debit).then_some(amount)),
+            txn_date: Set(date),
+            reference_table: Set(Some(reference.into())),
+            reference_id: Set(Some(id)),
+            narration: Set(Some(format!("{note} #{id}"))),
+            txn_group_id: Set(group),
+            created_at: Set(Utc::now().into()),
+            created_by: Set(Some(actor)),
+            ..Default::default()
+        }
+        .insert(txn)
+        .await
+        .map_err(internal_error("post advance transfer"))?;
+    }
+    update_account_balances(txn, changes).await
 }
 
 // ─── Audited sale voids ──────────────────────────────────────────────────────
@@ -583,7 +642,7 @@ async fn void_batch_sale_in_txn(
     reason: &str,
 ) -> Result<batch_sale_voids::Model, StatusCode> {
     // 0. Discover the owning batch without locking, then acquire locks in the
-    // shared order: batch -> sale -> order -> accounts ascending -> summary.
+    // shared order: batch -> sale -> order -> trader -> accounts ascending -> summary.
     // Take the final stock lock up front so a void never needs a lock
     // upgrade while holding the journal accounts.
     let batch_id: i32 = {
@@ -781,6 +840,22 @@ async fn void_batch_sale_in_txn(
 
     // 5. Lock all affected accounts in ascending id order.
     let mut account_ids: Vec<i32> = reversal_legs.iter().map(|l| l.account_id).collect();
+    let trader_id = match &origin {
+        VoidOrigin::Order(order) => Some(order.trader_id),
+        VoidOrigin::DirectAppDebit { app_trader_id, .. } => Some(*app_trader_id),
+        _ => None,
+    };
+    let restored = if let Some(id) = trader_id {
+        let (_, balance) = credit_limit::locked_balance(txn, id).await?;
+        // Only the part that crosses zero becomes a liability. This includes
+        // prepaid sales and sales paid after posting, even with other dues.
+        sale.value - balance.max(Decimal::ZERO).min(sale.value)
+    } else {
+        Decimal::ZERO
+    };
+    if !restored.is_zero() {
+        account_ids.extend([RECEIVABLE_ACCOUNT_ID, CUSTOMER_ADVANCES_ACCOUNT_ID]);
+    }
     account_ids.sort_unstable();
     account_ids.dedup();
     for account_id in account_ids {
@@ -886,6 +961,17 @@ async fn void_batch_sale_in_txn(
         )
         .await?;
     }
+
+    post_advance_transfer(
+        txn,
+        restored,
+        void.void_id,
+        txn_group_id,
+        voided_at.date_naive(),
+        actor_id,
+        true,
+    )
+    .await?;
 
     // 9. Reverse the linked debt exactly once.
     match origin {

@@ -581,6 +581,7 @@ mod db_tests {
         "CREATE TABLE users (user_id serial PRIMARY KEY, name varchar(100) NOT NULL, email varchar(100) NOT NULL UNIQUE, password varchar(100) NOT NULL, role user_role NOT NULL, created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP, phone varchar(15))",
         "CREATE TABLE traders (trader_id serial PRIMARY KEY, name varchar(100) NOT NULL, phone_number varchar(15) NOT NULL, address text NOT NULL, bank_account_no varchar(30) NOT NULL, bank_name varchar(100) NOT NULL, ifsc_code varchar(15) NOT NULL, created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP)",
         "CREATE TABLE app_traders (id serial PRIMARY KEY, email varchar(255) NOT NULL UNIQUE, name varchar(150) NOT NULL, phone varchar(15) NOT NULL UNIQUE, credit_limit numeric(18,2), credit_terms_days integer, created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP, password_hash varchar(255) NOT NULL, linked_trader_id integer REFERENCES traders(trader_id))",
+        "CREATE TABLE orders(trader_id int,status text,total_amount numeric)",
         "CREATE TABLE ledger_accounts (account_id integer PRIMARY KEY, name varchar(150) NOT NULL, account_type ledger_account_type NOT NULL, current_balance numeric(18,2) NOT NULL DEFAULT 0.00, created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP)",
         "CREATE TABLE ledger_entries (entry_id serial PRIMARY KEY, account_id integer NOT NULL REFERENCES ledger_accounts(account_id), debit numeric(18,2), credit numeric(18,2), txn_date date NOT NULL, reference_table varchar(100), reference_id integer, narration text, txn_group_id uuid NOT NULL, created_at timestamptz NOT NULL DEFAULT CURRENT_TIMESTAMP, created_by integer NOT NULL REFERENCES users(user_id))",
         "CREATE TABLE trader_payments (payment_id serial PRIMARY KEY, trader_id integer NOT NULL REFERENCES traders(trader_id), amount numeric(18,2) NOT NULL, payment_date date NOT NULL, payment_mode varchar(50), reference_number varchar(100), notes text, created_at timestamptz NOT NULL DEFAULT now(), created_by integer REFERENCES users(user_id), txn_group_id uuid)",
@@ -590,7 +591,7 @@ mod db_tests {
         "INSERT INTO users (user_id, name, email, password, role) VALUES (1, 'Admin One', 'admin1@test.local', 'x', 'admin'), (2, 'Admin Two', 'admin2@test.local', 'x', 'admin'), (3, 'Trader User', 'trader@test.local', 'x', 'trader')",
         "INSERT INTO traders (trader_id, name, phone_number, address, bank_account_no, bank_name, ifsc_code) VALUES (1, 'Legacy One', '1000000001', 'addr', 'acct1', 'bank', 'IFSC1'), (2, 'Legacy Two', '1000000002', 'addr', 'acct2', 'bank', 'IFSC2')",
         "INSERT INTO app_traders (id, email, name, phone, password_hash, linked_trader_id) VALUES (10, 'app10@test.local', 'App Ten', '2000000010', 'hash', 1), (11, 'app11@test.local', 'App Eleven', '2000000011', 'hash', 1)",
-        "INSERT INTO ledger_accounts (account_id, name, account_type, current_balance) VALUES (101, 'Cash', 'asset', 0), (110, 'Receivable', 'asset', 0)",
+        "INSERT INTO ledger_accounts (account_id, name, account_type, current_balance) VALUES (101, 'Cash', 'asset', 0), (110, 'Receivable', 'asset', 0), (113,'Customer Advances','liability',0)",
     ];
 
     struct TestDb {

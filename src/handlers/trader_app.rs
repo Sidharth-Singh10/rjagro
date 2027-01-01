@@ -89,57 +89,86 @@ pub(crate) async fn credit_summary<C: ConnectionTrait>(
     trader: &app_traders::Model,
 ) -> Result<CreditSummary, StatusCode> {
     let trader_id = trader.id;
-    let dues = orders::Entity::find()
-        .filter(orders::Column::TraderId.eq(trader_id))
-        .filter(orders::Column::Status.eq(OrderStatus::Confirmed))
-        .all(db)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .into_iter()
-        .fold(sea_orm::prelude::Decimal::ZERO, |acc, o| {
-            acc + o.total_amount.unwrap_or_default()
-        });
+    // One snapshot for both the credit preview and locked allocation. Aggregate
+    // in PostgreSQL so collecting a receipt never loads the entire order book.
+    let (total_dues, paid) = if db.get_database_backend() == sea_orm::DbBackend::Postgres {
+        use sea_orm::{prelude::Decimal, DbBackend, Statement};
+        let sql = "
+            SELECT COALESCE((SELECT SUM(total_amount) FROM orders
+                             WHERE trader_id = $1 AND status = 'CONFIRMED'), 0)
+                   + COALESCE(SUM(CASE WHEN type = 'debit' THEN amount ELSE -amount END), 0) AS balance,
+                   COALESCE(SUM(amount) FILTER (WHERE type = 'payment'), 0) AS paid
+            FROM trader_ledger_entries
+            WHERE trader_id = $1 AND type::text IN ('debit', 'payment', 'reversal')";
+        let row = db
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                sql,
+                [trader_id.into()],
+            ))
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        (
+            row.try_get::<Decimal>("", "balance")
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            row.try_get::<Decimal>("", "paid")
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        )
+    } else {
+        let dues = orders::Entity::find()
+            .filter(orders::Column::TraderId.eq(trader_id))
+            .filter(orders::Column::Status.eq(OrderStatus::Confirmed))
+            .all(db)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .into_iter()
+            .fold(sea_orm::prelude::Decimal::ZERO, |acc, o| {
+                acc + o.total_amount.unwrap_or_default()
+            });
 
-    // Manual debits (e.g. batch sales recorded directly from the web app)
-    // are stored in trader_ledger_entries with entry_type = debit.
-    let manual_debits = trader_ledger_entries::Entity::find()
-        .filter(trader_ledger_entries::Column::TraderId.eq(trader_id))
-        .filter(trader_ledger_entries::Column::EntryType.eq(LedgerEntryType::Debit))
-        .all(db)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .into_iter()
-        .fold(sea_orm::prelude::Decimal::ZERO, |acc, e| acc + e.amount);
+        // Manual debits (e.g. batch sales recorded directly from the web app)
+        // are stored in trader_ledger_entries with entry_type = debit.
+        let manual_debits = trader_ledger_entries::Entity::find()
+            .filter(trader_ledger_entries::Column::TraderId.eq(trader_id))
+            .filter(trader_ledger_entries::Column::EntryType.eq(LedgerEntryType::Debit))
+            .all(db)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .into_iter()
+            .fold(sea_orm::prelude::Decimal::ZERO, |acc, e| acc + e.amount);
 
-    let dues = dues + manual_debits;
+        let dues = dues + manual_debits;
 
-    // Voids append a reversal row that cancels the linked manual debit while
-    // preserving both rows. Subtracting it here keeps the original debit
-    // visible in history and stops the voided sale from being billed.
-    let manual_reversals = trader_ledger_entries::Entity::find()
-        .filter(trader_ledger_entries::Column::TraderId.eq(trader_id))
-        .filter(trader_ledger_entries::Column::EntryType.eq(LedgerEntryType::Reversal))
-        .all(db)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .into_iter()
-        .fold(sea_orm::prelude::Decimal::ZERO, |acc, e| acc + e.amount);
+        // Voids append a reversal row that cancels the linked manual debit while
+        // preserving both rows. Subtracting it here keeps the original debit
+        // visible in history and stops the voided sale from being billed.
+        let manual_reversals = trader_ledger_entries::Entity::find()
+            .filter(trader_ledger_entries::Column::TraderId.eq(trader_id))
+            .filter(trader_ledger_entries::Column::EntryType.eq(LedgerEntryType::Reversal))
+            .all(db)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .into_iter()
+            .fold(sea_orm::prelude::Decimal::ZERO, |acc, e| acc + e.amount);
 
-    let dues = dues - manual_reversals;
+        let dues = dues - manual_reversals;
 
-    // Payments recorded on the per-trader ledger (trader_ledger_entries).
-    // NOTE: the legacy `trader_payments` table references the old `traders`
-    // table (not `app_traders`), so it must not be used for app traders.
-    let paid = trader_ledger_entries::Entity::find()
-        .filter(trader_ledger_entries::Column::TraderId.eq(trader_id))
-        .filter(trader_ledger_entries::Column::EntryType.eq(LedgerEntryType::Payment))
-        .all(db)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .into_iter()
-        .fold(sea_orm::prelude::Decimal::ZERO, |acc, e| acc + e.amount);
+        // Payments recorded on the per-trader ledger (trader_ledger_entries).
+        // NOTE: the legacy `trader_payments` table references the old `traders`
+        // table (not `app_traders`), so it must not be used for app traders.
+        let paid = trader_ledger_entries::Entity::find()
+            .filter(trader_ledger_entries::Column::TraderId.eq(trader_id))
+            .filter(trader_ledger_entries::Column::EntryType.eq(LedgerEntryType::Payment))
+            .all(db)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .into_iter()
+            .fold(sea_orm::prelude::Decimal::ZERO, |acc, e| acc + e.amount);
 
-    let total_dues = dues - paid;
+        let total_dues = dues - paid;
+        (total_dues, paid)
+    };
     let remaining_credit = trader.credit_limit.map(|limit| limit - total_dues);
 
     Ok(CreditSummary {

@@ -280,6 +280,12 @@ pub async fn update_account_balance<C: TransactionTrait + sea_orm::ConnectionTra
         .map_err(internal_error("fetch ledger account"))?
         .ok_or(StatusCode::BAD_REQUEST)?;
 
+    if account_id == crate::consts::CUSTOMER_ADVANCES_ACCOUNT_ID
+        && (account.account_type != LedgerAccountType::Liability
+            || account.name != "Customer Advances")
+    {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
     let amount = amount.unwrap_or_default();
     let signed_delta = match account.account_type {
         LedgerAccountType::Asset | LedgerAccountType::Expense => {
@@ -299,7 +305,18 @@ pub async fn update_account_balance<C: TransactionTrait + sea_orm::ConnectionTra
     };
 
     let backend = txn.get_database_backend();
+    // Reject an overdrawn pooled liability in the atomic increment. Individual
+    // opening credits still need reconciliation before enabling writes.
+    let guard_advance = account_id == crate::consts::CUSTOMER_ADVANCES_ACCOUNT_ID;
     let sql = match backend {
+        DbBackend::Postgres if guard_advance => {
+            "UPDATE ledger_accounts SET current_balance = current_balance + $1
+             WHERE account_id = $2 AND current_balance + $1 >= 0"
+        }
+        DbBackend::Sqlite if guard_advance => {
+            "UPDATE ledger_accounts SET current_balance = current_balance + ?1
+             WHERE account_id = ?2 AND ROUND(current_balance + ?1, 2) >= 0"
+        }
         DbBackend::Postgres => {
             "UPDATE ledger_accounts SET current_balance = current_balance + $1 WHERE account_id = $2"
         }

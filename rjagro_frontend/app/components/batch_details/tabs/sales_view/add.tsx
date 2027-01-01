@@ -340,8 +340,11 @@ const AddBatchSaleModal: React.FC<AddBatchSaleModalProps> = ({
 
                 {linked && <p role="alert" className="px-6 pb-4 text-amber-900">Select this customer under App Traders to use their credit account.</p>}
                 {isError && appId && receivable && <p className="px-6 pb-4">Credit preview unavailable. Credit will be checked on submission.</p>}
+                {receivable && appId != null && credit && Number(credit.total_dues) < 0 && (
+                    <p className="px-6 pb-4">Advance: ₹{Math.abs(Number(credit.total_dues))}. Applied automatically to this sale.</p>
+                )}
                 {over && <div role="alert" className="mx-6 mb-4 p-4 bg-amber-50 text-amber-950 rounded-lg">
-                    <p>Current balance ₹{credit?.total_dues}. This sale exceeds the ₹{credit?.credit_limit} limit by ₹{(excess / 100).toFixed(2)}.</p>
+                    <p>This sale exceeds the ₹{credit?.credit_limit} limit by ₹{(excess / 100).toFixed(2)}.</p>
                     {isAdmin ? <label>Approval reason
                         <textarea required maxLength={500} className={inputBaseClasses} value={reason} onChange={e => setReason(e.target.value)} />
                     </label> : <p>Admin approval required.</p>}

@@ -500,7 +500,8 @@ const OverviewModule = () => {
         const inventoryValue = balance(102) + balance(103) + balance(104);
         const receivables = balance(110);
         const payables = balance(105);
-        const workingCapital = cashBalance + inventoryValue + receivables - payables;
+        const advances = balance(113);
+        const workingCapital = cashBalance + inventoryValue + receivables - payables - advances;
 
         // Feed on hand and days of cover come precomputed from the server.
         const feedOnHand = feedSummary?.feed_on_hand ?? 0;
@@ -527,6 +528,7 @@ const OverviewModule = () => {
             inventoryValue,
             receivables,
             payables,
+            advances,
             workingCapital,
             feedOnHand,
             daysCover,
@@ -1187,7 +1189,7 @@ const OverviewModule = () => {
                 <OverviewKPI
                     title="Working Capital"
                     value={fmt(financials.workingCapital)}
-                    subtext="Cash + inventory + receivables − payables"
+                    subtext={`After payables and ${fmt(financials.advances)} in customer advances`}
                     icon={Briefcase}
                     color={chart.violet}
                 />

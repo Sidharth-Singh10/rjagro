@@ -335,7 +335,7 @@ async fn seed_base(db: &DatabaseConnection) {
         "INSERT INTO ledger_accounts (account_id, name, account_type, current_balance)
          VALUES (101, 'Cash', 'asset', 0),
                 (108, 'Revenue', 'revenue', 0),
-                (110, 'Receivable', 'asset', 0)",
+                (110, 'Receivable', 'asset', 0), (113,'Customer Advances','liability',0)",
     )
     .await;
 }
@@ -416,6 +416,7 @@ async fn void_order_sale_preserves_statement_and_restores_stock_once() {
     )
     .await;
 
+    exec(&db, "UPDATE ledger_accounts SET current_balance=300 WHERE account_id=110").await;
     let voided = void_batch_sale(
         State(db.clone()),
         Path(1),
@@ -497,6 +498,10 @@ async fn void_order_sale_preserves_statement_and_restores_stock_once() {
         )
         .await,
         Decimal::ZERO
+    );
+    assert_eq!(
+        query_decimal(&db, "SELECT current_balance AS v FROM ledger_accounts WHERE account_id=113").await,
+        Decimal::from(200)
     );
     // Stock/revenue/profit restored once.
     assert_eq!(query_i64(&db, "SELECT current_bird_count::bigint AS v FROM batches WHERE batch_id = 1").await, 100);
@@ -675,6 +680,68 @@ async fn void_order_sale_preserves_statement_and_restores_stock_once() {
 }
 
 #[tokio::test]
+async fn prepaid_direct_sale_consumes_only_its_value_and_void_restores_it() {
+    let Some(test) = setup().await else {
+        return;
+    };
+    let db = test.db.clone();
+    seed_base(&db).await;
+    exec(
+        &db,
+        "INSERT INTO batch_closure_summary (
+            batch_id, start_date, end_date, initial_chicken_count,
+            available_chicken_count, revenue, gross_profit
+         ) VALUES (1, CURRENT_DATE - 30, CURRENT_DATE, 100, 100, 0, 0)",
+    )
+    .await;
+
+    exec(&db, "INSERT INTO trader_ledger_entries(trader_id,type,amount,payment_mode) VALUES (1,'payment',700,'bank')").await;
+    exec(
+        &db,
+        "UPDATE ledger_accounts SET current_balance=700 WHERE account_id=113",
+    )
+    .await;
+    exec(&db, "UPDATE app_traders SET credit_limit=0 WHERE id=1").await;
+    let Json(sale) = crate::handlers::batch_sales::create_batch_sale(
+        State(db.clone()),
+        Extension("1".into()),
+        Json(CreateBatchSale {
+            item_code: "DC101".to_string(),
+            batch_id: 1,
+            trader_id: 0,
+            // 10.01 × 49.95 = 499.9995: both sale and journal must store 500.00.
+            avg_weight: Decimal::new(1001, 2),
+            rate: Decimal::new(4995, 2),
+            quantity: Decimal::from(4),
+            payment_type: PaymentType::Receivable,
+            created_by: 1,
+            app_trader_id: Some(1),
+            sale_date: Utc::now().date_naive(),
+        }),
+    )
+    .await
+    .expect("create direct app sale");
+    let advance = "SELECT current_balance AS v FROM ledger_accounts WHERE account_id=113";
+    let due = "SELECT current_balance AS v FROM ledger_accounts WHERE account_id=110";
+    assert_eq!(query_decimal(&db, advance).await, Decimal::from(200));
+    assert_eq!(query_decimal(&db, due).await, Decimal::ZERO);
+    let _ = void_batch_sale(
+        State(db.clone()),
+        Path(sale.id),
+        Extension("1".into()),
+        Extension(UserRole::Admin),
+        void_payload("prepaid sale cancelled"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(query_decimal(&db, advance).await, Decimal::from(700));
+    assert_eq!(query_decimal(&db, due).await, Decimal::ZERO);
+    assert_eq!(query_i64(&db, "SELECT COUNT(*) AS v FROM ledger_entries WHERE account_id=113 AND (debit=500 OR credit=500)").await,2);
+    assert_eq!(query_i64(&db,"SELECT COUNT(*) AS v FROM (SELECT txn_group_id FROM ledger_entries GROUP BY txn_group_id HAVING SUM(debit) <> SUM(credit)) bad").await,0);
+    test.cleanup().await;
+}
+
+#[tokio::test]
 async fn void_direct_app_sale_reverses_debit_and_keeps_payment_credit() {
     let Some(test) = setup().await else { return; };
     let db = test.db.clone();
@@ -734,6 +801,7 @@ async fn void_direct_app_sale_reverses_debit_and_keeps_payment_credit() {
     )
     .await;
 
+    exec(&db, "UPDATE ledger_accounts SET current_balance=300 WHERE account_id=110").await;
     // Simulate app-account link drift/unlink after the explicit direct sale.
     exec(&db, "UPDATE app_traders SET linked_trader_id = NULL WHERE id = 1").await;
 
@@ -747,6 +815,10 @@ async fn void_direct_app_sale_reverses_debit_and_keeps_payment_credit() {
     .await
     .expect("void direct sale");
 
+    assert_eq!(
+        query_decimal(&db, "SELECT current_balance AS v FROM ledger_accounts WHERE account_id=113").await,
+        Decimal::from(200)
+    );
     assert_eq!(
         query_i64(
             &db,
@@ -886,6 +958,10 @@ async fn failed_void_rolls_back_void_journal_balance_order_and_audit() {
     )
     .await;
     assert!(matches!(failed, Err(StatusCode::INTERNAL_SERVER_ERROR)));
+    assert_eq!(
+        query_decimal(&db, "SELECT current_balance AS v FROM ledger_accounts WHERE account_id=113").await,
+        Decimal::ZERO
+    );
 
     assert_eq!(
         query_i64(&db, "SELECT COUNT(*)::bigint AS v FROM batch_sale_voids").await,

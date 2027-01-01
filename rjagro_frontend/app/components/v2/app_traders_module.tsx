@@ -121,15 +121,24 @@ const AppTradersModule: React.FC = () => {
 
     const { data: ledger, isLoading: ledgerLoading } = useQuery<TraderLedgerView>({
         queryKey: ledgerQueryKey,
-        queryFn: () => {
+        queryFn: async () => {
             if (!selected) return Promise.reject(new Error("No trader selected"));
-            if (filtered) return fetchAppTraderStatement(selected.id, from || undefined, to || undefined);
+            if (filtered) {
+                const statement = await fetchAppTraderStatement(selected.id, from || undefined, to || undefined);
+                // Older APIs return only period totals. Never treat those as current dues.
+                if ("current_balance" in statement && statement.current_balance != null) {
+                    return { ...statement, balance: String(statement.current_balance) };
+                }
+                const current = await fetchAppTraderLedger(selected.id);
+                return { ...current, entries: statement.entries };
+            }
             return fetchAppTraderLedger(selected.id);
         },
         enabled: !!selected,
         staleTime: 30 * 1000,
     });
 
+    const balance = ledger?.balance == null || !String(ledger.balance).trim() ? NaN : Number(ledger.balance);
     const resetPayment = () => {
         setAmount("");
         setMode("cash");
@@ -201,6 +210,7 @@ const AppTradersModule: React.FC = () => {
                 releasePaymentIntent(scope, idempotencyKey);
                 refreshPendingState();
                 queryClient.invalidateQueries({ queryKey: ['app-trader-ledger', selected.id] });
+                queryClient.invalidateQueries({ queryKey: ['sale-credit', selected.id] });
                 setShowPayment(false);
                 resetPayment();
                 setActionSuccess(`Payment of ₹${fmtMoney(String(amt))} recorded for ${selected.name}`);
@@ -327,10 +337,13 @@ const AppTradersModule: React.FC = () => {
                         </div>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                        <SummaryCard label="Total Dues (Debits)" value={fmtMoney(ledger?.total_debits)} tone="debit" />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+                        <SummaryCard label="Net Debits" value={fmtMoney(ledger?.total_debits)} tone="debit" />
                         <SummaryCard label="Total Payments" value={fmtMoney(ledger?.total_payments)} tone="payment" />
-                        <SummaryCard label="Balance Outstanding" value={fmtMoney(ledger?.balance)} tone="balance" />
+                        {Number.isFinite(balance) && <>
+                            <SummaryCard label="Outstanding (Current)" value={fmtMoney(String(Math.max(balance, 0)))} tone="balance" />
+                            <SummaryCard label="Advance (Current)" value={fmtMoney(String(Math.max(-balance, 0)))} tone="payment" />
+                        </>}
                     </div>
 
                     <div className="bg-white rounded-xl shadow-sm border border-gray-100">
@@ -482,6 +495,7 @@ const AppTradersModule: React.FC = () => {
                                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                                     <div>
                                         <label className="block text-sm font-medium text-gray-700 mb-1.5">Amount (₹)</label>
+                                        <p className="text-xs text-gray-600 mb-2">Payments clear dues first. Any excess becomes an advance for future sales.</p>
                                         <input
                                             type="number"
                                             min="0"

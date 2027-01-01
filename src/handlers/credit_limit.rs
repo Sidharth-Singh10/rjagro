@@ -56,16 +56,12 @@ pub async fn preview(
         .map(Json)
 }
 
-// Serialize all increases in exposure before reading the balance. A separate
-// statement after the lock wait sees the previous sale under READ COMMITTED.
-// NO KEY UPDATE allows concurrent receipt FK checks; receipts and voids can
-// only decrease exposure.
-pub async fn check(
+// All app balance mutations acquire this lock before reading full history.
+// A separate statement after the wait sees the previous commit at READ COMMITTED.
+pub async fn locked_balance(
     txn: &DatabaseTransaction,
     id: i32,
-    amount: Decimal,
-    approval: Option<&Exception>,
-) -> Result<app_traders::Model, StatusCode> {
+) -> Result<(app_traders::Model, Decimal), StatusCode> {
     let trader = if txn.get_database_backend() == DbBackend::Postgres {
         app_traders::Entity::find()
             .from_raw_sql(Statement::from_sql_and_values(
@@ -80,23 +76,34 @@ pub async fn check(
     }
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .ok_or(StatusCode::NOT_FOUND)?;
+    let balance = super::trader_app::credit_summary(txn, &trader)
+        .await?
+        .total_dues;
+    Ok((trader, balance))
+}
+
+pub async fn check(
+    txn: &DatabaseTransaction,
+    id: i32,
+    amount: Decimal,
+    approval: Option<&Exception>,
+) -> Result<(app_traders::Model, Decimal), StatusCode> {
+    let (trader, balance) = locked_balance(txn, id).await?;
+    let applied = (-balance).max(Decimal::ZERO).min(amount);
     if let Some(limit) = trader.credit_limit {
-        let balance = super::trader_app::credit_summary(txn, &trader)
-            .await?
-            .total_dues;
         if balance.checked_add(amount).ok_or(StatusCode::BAD_REQUEST)? > limit {
             let approved = approval.ok_or(StatusCode::PAYMENT_REQUIRED)?;
             if approved.limit != limit || approved.balance != balance {
                 return Err(StatusCode::CONFLICT);
             }
-            return Ok(trader);
+            return Ok((trader, applied));
         }
     }
     // Never silently convert a stale exception into an ordinary sale.
     if approval.is_some() {
         return Err(StatusCode::CONFLICT);
     }
-    Ok(trader)
+    Ok((trader, applied))
 }
 
 impl Exception {

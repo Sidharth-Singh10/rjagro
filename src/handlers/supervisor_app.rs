@@ -433,7 +433,7 @@ async fn close_order_in_txn(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let app_trader =
+    let (app_trader, advance_applied) =
         credit_limit::check(txn, order.trader_id, total_amount, approval.as_ref()).await?;
     let changes = orders::ActiveModel {
         actual_weight: Set(Some(payload.actual_weight)),
@@ -555,7 +555,7 @@ async fn close_order_in_txn(
     // Reuse the batch-sale helper: posts Dr 110 / Cr 108 and updates balances.
     // The trader's due is derived once from this CONFIRMED order; do not insert
     // a manual trader_ledger_entries debit here or it would double-charge.
-    insert_batch_sales_ledger_entries(txn, &inserted_sale, actor_id)
+    insert_batch_sales_ledger_entries(txn, &inserted_sale, actor_id, advance_applied)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
