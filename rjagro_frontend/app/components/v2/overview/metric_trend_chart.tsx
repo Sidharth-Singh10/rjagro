@@ -204,7 +204,7 @@ export const MetricTrendChart = memo(({
                                 strokeWidth={2.5}
                                 dot={{ r: 3, fill: s.color }}
                                 activeDot={{ r: 5, stroke: s.color, strokeWidth: 2 }}
-                                connectNulls
+                                connectNulls={s.key !== 'mortality_pct'}
                             />
                         ),
                     )}

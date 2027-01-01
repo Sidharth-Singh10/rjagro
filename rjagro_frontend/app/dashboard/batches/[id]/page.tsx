@@ -4,6 +4,7 @@ import { fetchAppTraders } from "@/app/api/app_traders";
 import { fetchBatchSalesByBatchId } from "@/app/api/batch_sales";
 import { fetchBatchById } from "@/app/api/batches";
 import { fetchBirdCountHistoryById } from "@/app/api/bird_count_history";
+import { indexDeaths, mortality, formatMortality } from "@/app/utils/mortality";
 import { fetchStockReturnsByBatch } from "@/app/api/stock_returns";
 import { BatchHeader } from "@/app/components/batch_details/header";
 import { BatchDetailsSkeleton } from "@/app/components/batch_details/helpers/loading";
@@ -61,7 +62,7 @@ export default function BatchDetailsPage() {
 
 
     const { data: batch, isLoading } = useQuery({
-        queryKey: ["batch_new"],
+        queryKey: ["batch_new", batchId],
         queryFn: () => fetchBatchById(batchId),
     });
 
@@ -78,7 +79,7 @@ export default function BatchDetailsPage() {
     });
 
     const { data: birdCountHistory = [], isLoading: isBirdCountLoading } = useQuery({
-        queryKey: ["bird_count_history_new", batchId],
+        queryKey: ["bird_count_history", batchId],
         queryFn: () => fetchBirdCountHistoryById(batchId),
         enabled: !!batchId
     });
@@ -146,12 +147,8 @@ export default function BatchDetailsPage() {
         </div>
     );
 
-    // Mortality is explicitly recorded deaths only; stock also moves through
-    // sales, returns, additions and legacy opening reconciliation.
-    const recordedDeaths = birdCountHistory.reduce((sum, r) => sum + (Number(r.deaths) || 0), 0);
-    const mortalityRate = batch.initial_bird_count > 0
-        ? ((recordedDeaths / batch.initial_bird_count) * 100).toFixed(2)
-        : '0.00';
+    const deaths = indexDeaths(birdCountHistory);
+    const mortalityRate = mortality(deaths, batchId, batch.initial_bird_count);
 
     return (
         <div className="min-h-dvh bg-gray-50 p-3 sm:p-6">
@@ -178,10 +175,11 @@ export default function BatchDetailsPage() {
                 />
                 <KPICard
                     title="Mortality Rate"
-                    value={`${mortalityRate}%`}
-                    subtext="Target: < 3%"
+                    value={formatMortality(mortalityRate)}
+                    subtext={mortalityRate === null ? "Mortality unavailable" :
+                        `${deaths.get(batchId)} deaths / ${batch.initial_bird_count} initial birds · Target: < 3%`}
                     icon={AlertTriangle}
-                    color={Number(mortalityRate) > 5 ? "#dc2626" : "#34714a"}
+                    color={mortalityRate === null ? "#64748b" : mortalityRate > 5 ? "#dc2626" : "#34714a"}
                 />
                 {isAdmin && (
                     <ExpenseKPICard

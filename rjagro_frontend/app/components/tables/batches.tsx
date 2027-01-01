@@ -6,6 +6,7 @@ import { Batch, BirdCountHistory } from '@/app/types/interfaces';
 import { useBatchesSorting } from '@/app/hooks/custom_sorting';
 import SortableHeader from './sortable_headers/header';
 import Link from 'next/link';
+import { indexDeaths, mortality as batchMortality, formatMortality } from '@/app/utils/mortality';
 
 interface BatchesTableProps {
     batches: Batch[];
@@ -15,27 +16,12 @@ interface BatchesTableProps {
 
 const BatchesTable: React.FC<BatchesTableProps> = ({
     batches,
-    birdCountHistory = [],
+    birdCountHistory,
     loading,
 }) => {
     const { sortedData, requestSort, getSortIcon } = useBatchesSorting(batches);
 
-    const deathsByBatch = useMemo(() => {
-        const map = new Map<number, number>();
-        birdCountHistory.forEach(row => {
-            map.set(row.batch_id, (map.get(row.batch_id) ?? 0) + (Number(row.deaths) || 0));
-        });
-        return map;
-    }, [birdCountHistory]);
-
-    // Mortality uses explicitly recorded bird-count history deaths. Manual
-    // additions, stock returns and legacy reconciliation make
-    // initial - current - sold an unreliable mortality estimate.
-    const calculateMortality = (batch: Batch): number => {
-        if (batch.initial_bird_count <= 0) return 0;
-        const deaths = deathsByBatch.get(batch.batch_id) ?? 0;
-        return (deaths / batch.initial_bird_count) * 100;
-    };
+    const deathsByBatch = useMemo(() => indexDeaths(birdCountHistory), [birdCountHistory]);
 
     const calculateDaysRunning = (startDate: string, endDate: string, status: string): number => {
         const start = new Date(startDate);
@@ -144,7 +130,8 @@ const BatchesTable: React.FC<BatchesTableProps> = ({
                                     </td>
                                     <td className="px-4 py-4 whitespace-nowrap text-sm text-gray-900">
                                         {(() => {
-                                            const mortality = calculateMortality(batch);
+                                            const mortality = batchMortality(deathsByBatch, batch.batch_id, batch.initial_bird_count);
+                                            if (mortality === null) return '—';
                                             return (
                                                 <span className={`inline-flex px-2 py-1 text-xs font-semibold rounded-full ${mortality > 10
                                                     ? 'bg-red-100 text-red-800'
@@ -152,7 +139,7 @@ const BatchesTable: React.FC<BatchesTableProps> = ({
                                                         ? 'bg-yellow-100 text-yellow-800'
                                                         : 'bg-green-100 text-green-800'
                                                     }`}>
-                                                    {mortality.toFixed(1)}%
+                                                    {formatMortality(mortality)}
                                                 </span>
                                             );
                                         })()}

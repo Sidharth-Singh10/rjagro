@@ -23,7 +23,7 @@ export const MortalityChart = memo(({ data }: Props) => {
         return (
             <ChartCard title="Mortality Rate by Batch">
                 <div className="h-[300px] flex items-center justify-center text-sm text-gray-400">
-                    No active batches
+                    No mortality data for active batches
                 </div>
             </ChartCard>
         );
