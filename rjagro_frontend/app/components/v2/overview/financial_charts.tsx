@@ -143,7 +143,7 @@ export const EfficiencyChart = memo(({ data, headerControls }: Props) => (
         title="Mortality & FCR"
         data={data}
         headerControls={headerControls}
-        leftTickFormatter={pctTick}
+        leftTickFormatter={pct}
         rightTickFormatter={(value: number) => Number(value).toFixed(1)}
         emptyText="No closed batch history yet"
         series={[

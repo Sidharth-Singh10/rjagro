@@ -1,6 +1,13 @@
 import { BirdCountHistory, BirdCountHistoryPayload } from '../types/interfaces';
 import api from '../utils/api';
 import { toast } from 'react-toastify';
+import type { QueryClient } from '@tanstack/react-query';
+
+function refreshBirdCounts(client: QueryClient) {
+    return Promise.all(['bird_count_history', 'batch_new', 'batches'].map(key =>
+        client.invalidateQueries({ queryKey: [key] })
+    ));
+}
 
 export const fetchBirdCountHistory = async (): Promise<BirdCountHistory[]> => {
     const response = await api.get('/getall/bird_count_history');
@@ -14,7 +21,7 @@ export const fetchBirdCountHistoryById = async (batchId: number): Promise<BirdCo
 
 export const handleAddBirdCountHistory = async (
     payload: BirdCountHistoryPayload,
-    queryClient: any,
+    queryClient: QueryClient,
     setLoading: (loading: boolean) => void,
     onSuccess?: () => void
 ) => {
@@ -34,7 +41,7 @@ export const handleAddBirdCountHistory = async (
     try {
         await api.post('/insert/bird_count_history', payload);
 
-        queryClient.invalidateQueries(['bird_count_history']);
+        await refreshBirdCounts(queryClient);
 
         toast.success('Bird count record added successfully!');
         if (onSuccess) onSuccess();
@@ -48,13 +55,13 @@ export const handleAddBirdCountHistory = async (
 
 export const handleDeleteBirdCountHistory = async (
     recordId: number,
-    queryClient?: any
+    queryClient?: QueryClient
 ) => {
     try {
         await api.delete(`/delete/bird_count_history/${recordId}`);
 
         toast.success(`Bird count record #${recordId} deleted!`);
-        queryClient?.invalidateQueries(['bird_count_history']);
+        if (queryClient) await refreshBirdCounts(queryClient);
     } catch (error) {
         console.error('Error deleting bird count record:', error);
         toast.error('Error deleting bird count record');

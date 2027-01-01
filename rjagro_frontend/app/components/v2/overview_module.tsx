@@ -12,6 +12,7 @@ import { fetchBatchSales, fetchBatchSalesByBatchId } from '@/app/api/batch_sales
 import { fetchPurchases } from '@/app/api/purchases';
 import { fetchBatches, fetchBatchClosures } from '@/app/api/batches';
 import { fetchBirdCountHistory } from '@/app/api/bird_count_history';
+import { formatMortality, indexDeaths, mortality, monthlyMortality, overallMortality } from '@/app/utils/mortality';
 import { fetchLoans } from '@/app/api/loans';
 import { fetchInventory } from '@/app/api/inventory';
 import { fetchItems } from '@/app/api/items';
@@ -127,7 +128,7 @@ const OverviewModule = () => {
     const { data: batchSales = [] } = useQuery({
         queryKey: ['batch_sales'], queryFn: fetchBatchSales, staleTime: STALE,
     });
-    const { data: birdCountHistory = [] } = useQuery({
+    const { data: birdCountHistory } = useQuery({
         queryKey: ['bird_count_history'], queryFn: fetchBirdCountHistory, staleTime: STALE,
     });
     const { data: purchases = [] } = useQuery({
@@ -233,21 +234,26 @@ const OverviewModule = () => {
         return map;
     }, [batches]);
 
-    // ── Stored metrics history (monthly snapshots only) ───────────────
+    const deathsByBatch = useMemo(() => indexDeaths(birdCountHistory), [birdCountHistory]);
+    // A stored zero can mean no closures. Derive mortality from the same
+    // history as the batch views, leaving gaps when there is no basis.
     const metricPeriods = useMemo(() => {
         const grouped: Record<string, Record<string, number>> = {};
         metricSnapshots.forEach(snapshot => {
             const bucket = grouped[snapshot.period_key] ?? {};
-            bucket[snapshot.metric_key] = n(snapshot.value);
+            if (snapshot.metric_key !== 'mortality_pct') bucket[snapshot.metric_key] = n(snapshot.value);
             grouped[snapshot.period_key] = bucket;
         });
+        for (const [month, rate] of monthlyMortality(deathsByBatch, batchClosures)) {
+            if (rate !== null && grouped[month]) grouped[month].mortality_pct = rate;
+        }
 
         const monthRows: SeriesPoint[] = Object.entries(grouped)
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([key, metrics]) => ({ key, label: getMonthLabel(key), ...metrics }));
 
         return { monthRows };
-    }, [metricSnapshots]);
+    }, [metricSnapshots, deathsByBatch, batchClosures]);
 
     // ── Financial chart range filters (monthly) ───────────────────────
     const monthlyOptions = useMemo(() => [
@@ -420,20 +426,7 @@ const OverviewModule = () => {
             : 0;
 
         const activeBatches = batches.filter(b => b.status === 'Open');
-        const deathsByBatchForMortality: Record<number, number> = {};
-        birdCountHistory.forEach(row => {
-            deathsByBatchForMortality[row.batch_id] =
-                (deathsByBatchForMortality[row.batch_id] ?? 0) + n(row.deaths);
-        });
-        let totalDeaths = 0, totalInitial = 0, totalBirds = 0;
-        for (const b of activeBatches) {
-            totalDeaths += deathsByBatchForMortality[b.batch_id] ?? 0;
-            totalInitial += n(b.initial_bird_count);
-            totalBirds += n(b.current_bird_count);
-        }
-        const overallMortality = totalInitial > 0
-            ? (totalDeaths / totalInitial) * 100
-            : 0;
+        const totalBirds = activeBatches.reduce((sum, b) => sum + n(b.current_bird_count), 0);
 
         let outstandingLoanBalance = 0;
         for (const l of loans) {
@@ -464,12 +457,12 @@ const OverviewModule = () => {
             closedRevenueThisMonth,
             activeBatchCount: activeBatches.length,
             totalBirds,
-            overallMortality,
+            overallMortality: overallMortality(deathsByBatch, activeBatches),
             outstandingLoanBalance,
             activeLoanCount: loans.filter(l => l.status === 'Active').length,
             avgRevenuePerBird,
         };
-    }, [ledgerAccounts, batchSales, batches, birdCountHistory, loans, batchClosures]);
+    }, [ledgerAccounts, batchSales, batches, deathsByBatch, loans, batchClosures]);
 
     // ── Financial month metrics (net profit, cash flow, working capital) ──
     const financials = useMemo(() => {
@@ -894,23 +887,15 @@ const OverviewModule = () => {
 
     // ── Mortality rate per active batch (recorded history deaths) ─────
     const mortalityData = useMemo(() => {
-        const deathsByBatch: Record<number, number> = {};
-        birdCountHistory.forEach(row => {
-            deathsByBatch[row.batch_id] = (deathsByBatch[row.batch_id] ?? 0) + n(row.deaths);
-        });
-
         return batches
             .filter(b => b.status === 'Open')
-            .map(b => {
-                const deaths = deathsByBatch[b.batch_id] ?? 0;
-                const pct = n(b.initial_bird_count) > 0
-                    ? (deaths / n(b.initial_bird_count)) * 100
-                    : 0;
-                return { label: `Batch ${b.batch_id}`, mortalityPct: parseFloat(pct.toFixed(2)) };
+            .flatMap(b => {
+                const pct = mortality(deathsByBatch, b.batch_id, b.initial_bird_count);
+                return pct === null ? [] : [{ label: `Batch ${b.batch_id}`, mortalityPct: pct }];
             })
             .sort((a, b) => b.mortalityPct - a.mortalityPct)
             .slice(0, 10);
-    }, [batches, birdCountHistory]);
+    }, [batches, deathsByBatch]);
 
     // ── FCR detail modal ──────────────────────────────────────────────
     const [selectedFCR, setSelectedFCR] = useState<FCRData | null>(null);
@@ -1212,7 +1197,7 @@ const OverviewModule = () => {
                 <OverviewKPI
                     title="Total Live Birds"
                     value={kpis.totalBirds.toLocaleString('en-IN')}
-                    subtext={`${kpis.overallMortality.toFixed(2)}% overall mortality`}
+                    subtext={`${formatMortality(kpis.overallMortality)} overall mortality`}
                     icon={Heart}
                     color={chart.rose}
                 />
