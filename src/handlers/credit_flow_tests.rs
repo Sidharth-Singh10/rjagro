@@ -282,6 +282,40 @@ async fn balance(db: &DatabaseConnection, account_id: i32) -> Decimal {
 }
 
 #[tokio::test]
+async fn legacy_close_can_confirm_but_cannot_change_the_locked_measurements() {
+    let db = test_db().await;
+    seed_base(&db).await;
+    let submit = |json: serde_json::Value| {
+        close_order_handler(
+            State(db.clone()),
+            Path(1),
+            Extension("5".into()),
+            Extension(UserRole::Supervisor),
+            axum::Json(serde_json::from_value(json).unwrap()),
+        )
+    };
+    let original = serde_json::json!({"actual_weight": 100, "actual_birds": 10, "entry_rate": 10});
+    for field in ["actual_weight", "actual_birds"] {
+        let mut stale = original.clone();
+        stale[field] = serde_json::json!(9);
+        stale["correction_reason"] = serde_json::json!("Reweighed");
+        assert_eq!(
+            submit(stale).await.unwrap_err(),
+            axum::http::StatusCode::CONFLICT
+        );
+    }
+    let mut partial = original.clone();
+    partial["expected_weight"] = serde_json::json!(100);
+    assert_eq!(
+        submit(partial).await.unwrap_err(),
+        axum::http::StatusCode::BAD_REQUEST
+    );
+    assert!(audit_log::Entity::find().all(&db).await.unwrap().is_empty());
+    assert_eq!(submit(original).await.unwrap().0.status, "CONFIRMED");
+    assert_eq!(audit_log::Entity::find().all(&db).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn close_checks_originals_and_requires_a_reason_only_for_numeric_changes() {
     use axum::http::StatusCode;
     let db = test_db().await;
@@ -295,8 +329,8 @@ async fn close_checks_originals_and_requires_a_reason_only_for_numeric_changes()
             axum::Json(CloseOrderPayload {
                 actual_weight: dec(weight),
                 actual_birds: birds,
-                expected_weight: dec(expected_weight),
-                expected_birds,
+                expected_weight: Some(dec(expected_weight)),
+                expected_birds: Some(expected_birds),
                 entry_rate: dec("10"),
                 correction_reason: reason.map(str::to_owned),
             }),
@@ -343,8 +377,8 @@ async fn credit_exception_cannot_substitute_approval_for_correction_reason() {
             Extension(role),
             axum::Json(super::credit_limit::Approval {
                 sale: CloseOrderPayload {
-                    expected_weight: dec("100"),
-                    expected_birds: 10,
+                    expected_weight: Some(dec("100")),
+                    expected_birds: Some(10),
                     actual_weight: dec("100"),
                     actual_birds: 9,
                     entry_rate: dec("600"),
@@ -385,8 +419,8 @@ async fn close_records_both_measurements_and_authenticated_admin_on_ordinary_clo
         Extension("5".into()),
         Extension(UserRole::Admin),
         axum::Json(CloseOrderPayload {
-            expected_weight: dec("100"),
-            expected_birds: 10,
+            expected_weight: Some(dec("100")),
+            expected_birds: Some(10),
             actual_weight: dec("95.5"),
             actual_birds: 9,
             entry_rate: dec("10"),
@@ -425,8 +459,8 @@ async fn supervisor_close_posts_receivable_to_110_and_108_and_never_duplicates_d
         Extension("5".to_string()),
         Extension(UserRole::Supervisor),
         axum::Json(CloseOrderPayload {
-            expected_weight: dec("100"),
-            expected_birds: 10,
+            expected_weight: Some(dec("100")),
+            expected_birds: Some(10),
             correction_reason: Some("Reweighed".into()),
             actual_weight: dec("100.50"),
             actual_birds: 10,
@@ -503,8 +537,8 @@ async fn supervisor_close_posts_receivable_to_110_and_108_and_never_duplicates_d
         Extension("5".to_string()),
         Extension(UserRole::Supervisor),
         axum::Json(CloseOrderPayload {
-            expected_weight: dec("100"),
-            expected_birds: 10,
+            expected_weight: Some(dec("100")),
+            expected_birds: Some(10),
             correction_reason: Some("Reweighed".into()),
             actual_weight: dec("100.50"),
             actual_birds: 10,
@@ -543,8 +577,8 @@ async fn supervisor_close_rolls_back_order_sale_and_journal_on_failure() {
         Extension("5".to_string()),
         Extension(UserRole::Supervisor),
         axum::Json(CloseOrderPayload {
-            expected_weight: dec("100"),
-            expected_birds: 10,
+            expected_weight: Some(dec("100")),
+            expected_birds: Some(10),
             correction_reason: Some("Reweighed".into()),
             actual_weight: dec("50.00"),
             actual_birds: 5,
@@ -912,8 +946,8 @@ async fn close_and_weigh_reject_measurements_with_more_than_two_meaningful_decim
         Extension("5".to_string()),
         Extension(UserRole::Supervisor),
         axum::Json(CloseOrderPayload {
-            expected_weight: dec("100"),
-            expected_birds: 10,
+            expected_weight: Some(dec("100")),
+            expected_birds: Some(10),
             correction_reason: Some("Reweighed".into()),
             actual_weight: dec("100.505"),
             actual_birds: 10,
@@ -930,8 +964,8 @@ async fn close_and_weigh_reject_measurements_with_more_than_two_meaningful_decim
         Extension("5".to_string()),
         Extension(UserRole::Supervisor),
         axum::Json(CloseOrderPayload {
-            expected_weight: dec("100"),
-            expected_birds: 10,
+            expected_weight: Some(dec("100")),
+            expected_birds: Some(10),
             correction_reason: Some("Reweighed".into()),
             actual_weight: dec("100.50"),
             actual_birds: 10,
@@ -980,8 +1014,8 @@ async fn close_and_weigh_reject_measurements_with_more_than_two_meaningful_decim
         Extension("5".to_string()),
         Extension(UserRole::Supervisor),
         axum::Json(CloseOrderPayload {
-            expected_weight: dec("100"),
-            expected_birds: 10,
+            expected_weight: Some(dec("100")),
+            expected_birds: Some(10),
             correction_reason: Some("Reweighed".into()),
             actual_weight: dec("100.500"),
             actual_birds: 10,

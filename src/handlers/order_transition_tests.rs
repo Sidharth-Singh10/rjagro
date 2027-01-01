@@ -477,13 +477,59 @@ where
 
 fn close_payload(weight: &str, birds: i32, rate: &str) -> CloseOrderPayload {
     CloseOrderPayload {
-        expected_weight: dec("5"),
-        expected_birds: 2,
+        expected_weight: Some(dec("5")),
+        expected_birds: Some(2),
         correction_reason: Some("Reweighed".into()),
         actual_weight: dec(weight),
         actual_birds: birds,
         entry_rate: dec(rate),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn correction_requires_current_measurements_and_persists_reviewed_values() {
+    let Some(db) = connect_test_db().await else {
+        return;
+    };
+    let _guard = TEST_LOCK.lock().await;
+    let f = create_fixture(&db, "live", Some(OrderStatus::WeightEntered), false).await;
+    let id = f.order_id.unwrap();
+    let submit = |payload| {
+        close_order_handler(
+            State(db.clone()),
+            Path(id),
+            Extension(f.supervisor_id.to_string()),
+            Extension(UserRole::Supervisor),
+            Json(payload),
+        )
+    };
+    let mut stale = close_payload("6", 3, "10");
+    stale.expected_birds = Some(4);
+    assert_eq!(submit(stale).await.unwrap_err(), StatusCode::CONFLICT);
+    let mut blank = close_payload("6", 3, "10");
+    blank.correction_reason = Some("   ".into());
+    assert_eq!(submit(blank).await.unwrap_err(), StatusCode::BAD_REQUEST);
+    assert!(audits_for(&db, id).await.is_empty());
+    let result = submit(close_payload("6", 3, "10")).await.unwrap().0;
+    assert_eq!(result.status, "CONFIRMED");
+    let audit = audits_for(&db, id).await;
+    assert_eq!(audit.len(), 4);
+    assert_eq!(audit[2].old_value.as_deref(), Some("5 kg, 2 birds"));
+    assert_eq!(audit[2].new_value.as_deref(), Some("6 kg, 3 birds"));
+    assert_eq!(audit[3].new_value.as_deref(), Some("Reweighed"));
+    assert_eq!(audit[2].created_at, audit[3].created_at);
+    assert!(audit
+        .iter()
+        .all(|row| row.actor_id == f.supervisor_id && row.actor_type == "supervisor"));
+    assert_eq!(
+        query_i32(
+            &db,
+            "SELECT current_bird_count AS id FROM batches WHERE batch_id=$1",
+            vec![f.batch_id.into()]
+        )
+        .await,
+        97
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

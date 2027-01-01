@@ -397,7 +397,14 @@ async fn close_order_in_txn(
     let (Some(weight), Some(birds)) = (order.actual_weight, order.actual_birds) else {
         return Err(StatusCode::CONFLICT);
     };
-    if weight != payload.expected_weight || birds != payload.expected_birds {
+    // Older clients send only final values. Treat those as their reviewed
+    // baseline so they can confirm an unchanged order but never correct it.
+    let expected = match (payload.expected_weight, payload.expected_birds) {
+        (Some(kg), Some(count)) => (kg, count),
+        (None, None) => (payload.actual_weight, payload.actual_birds),
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    if (weight, birds) != expected {
         return Err(StatusCode::CONFLICT);
     }
     let correction = if weight != payload.actual_weight || birds != payload.actual_birds {
