@@ -961,9 +961,30 @@ pub struct LedgerEntryView {
 #[derive(Debug, Serialize)]
 pub struct TraderLedgerResponse {
     pub trader_id: i32,
+    /// Complete-history net debits (confirmed/manual debits minus reversals).
+    /// Never reduced by statement date filters.
     pub total_debits: Decimal,
+    /// Complete-history payments. Never reduced by statement date filters.
     pub total_payments: Decimal,
+    /// Authoritative current outstanding balance from complete history: positive
+    /// means amount due, negative means account credit. Kept as `balance` for
+    /// backwards compatibility with existing clients.
     pub balance: Decimal,
+    /// Same authoritative current balance as `balance`, under an explicit name.
+    pub current_balance: Decimal,
+    /// Signed balance immediately before `from` (zero when no start is supplied).
+    pub opening_balance: Decimal,
+    /// Net debits/reversals inside the selected statement period.
+    pub period_debits: Decimal,
+    /// Payments inside the selected statement period.
+    pub period_payments: Decimal,
+    /// Signed net movement inside the selected period
+    /// (`period_debits - period_payments`).
+    pub period_movement: Decimal,
+    /// Signed balance at the inclusive end of the selected period; equals
+    /// `current_balance` when no `to` is supplied but excludes later activity.
+    pub closing_balance: Decimal,
+    /// Transactions matching the selected date range, newest first.
     pub entries: Vec<LedgerEntryView>,
 }
 

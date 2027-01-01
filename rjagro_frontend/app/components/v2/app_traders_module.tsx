@@ -39,20 +39,47 @@ const fmtMoney = (value?: string | null): string => {
     });
 };
 
+const fmtMoneyOrUnavailable = (value?: string | null): string => {
+    if (value == null || !String(value).trim()) return "—";
+    const num = Number(value);
+    if (!Number.isFinite(num)) return "—";
+    return fmtMoney(value);
+};
+
+const fmtSignedMoney = (value?: string | null): string => {
+    if (value == null || !String(value).trim()) return "—";
+    const num = Number(value);
+    if (!Number.isFinite(num)) return "—";
+    if (num < 0) return `-₹${fmtMoney(String(Math.abs(num)))}`;
+    return `₹${fmtMoney(value)}`;
+};
+
 const fmtDate = (iso: string): string => {
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return iso;
     return d.toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
 };
 
-const SummaryCard = ({ label, value, tone }: { label: string; value: string; tone: "debit" | "payment" | "balance" }) => (
+const SummaryCard = ({
+    label,
+    value,
+    tone,
+    signedValue,
+}: {
+    label: string;
+    value: string;
+    tone: "debit" | "payment" | "balance";
+    signedValue?: string;
+}) => (
     <div className={`bg-white rounded-xl border p-5 shadow-sm ${
         tone === "debit" ? "border-gray-200" : tone === "payment" ? "border-green-100" : "border-gray-200"
     }`}>
         <p className="text-xs font-medium uppercase tracking-wider text-gray-500">{label}</p>
         <p className={`mt-2 text-2xl font-bold ${
             tone === "debit" ? "text-gray-900" : tone === "payment" ? "text-green-600" : "text-gray-900"
-        }`}>₹{value}</p>
+        }`}>
+            {signedValue !== undefined ? signedValue : value === "—" ? "—" : `₹${value}`}
+        </p>
     </div>
 );
 
@@ -328,10 +355,42 @@ const AppTradersModule: React.FC = () => {
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                        <SummaryCard label="Total Dues (Debits)" value={fmtMoney(ledger?.total_debits)} tone="debit" />
-                        <SummaryCard label="Total Payments" value={fmtMoney(ledger?.total_payments)} tone="payment" />
-                        <SummaryCard label="Balance Outstanding" value={fmtMoney(ledger?.balance)} tone="balance" />
+                        <SummaryCard label="Total Dues (Debits)" value={fmtMoneyOrUnavailable(ledger?.total_debits)} tone="debit" />
+                        <SummaryCard label="Total Payments" value={fmtMoneyOrUnavailable(ledger?.total_payments)} tone="payment" />
+                        <SummaryCard
+                            label="Balance Outstanding (Current)"
+                            value={fmtMoneyOrUnavailable(ledger?.current_balance ?? ledger?.balance)}
+                            tone="balance"
+                        />
                     </div>
+
+                    {filtered && ledger && (
+                        <div className="space-y-2">
+                            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                                <SummaryCard
+                                    label="Opening Balance"
+                                    value=""
+                                    signedValue={fmtSignedMoney(ledger.opening_balance)}
+                                    tone="balance"
+                                />
+                                <SummaryCard
+                                    label="Period Movement"
+                                    value=""
+                                    signedValue={fmtSignedMoney(ledger.period_movement)}
+                                    tone="balance"
+                                />
+                                <SummaryCard
+                                    label="Closing Balance (Selected End)"
+                                    value=""
+                                    signedValue={fmtSignedMoney(ledger.closing_balance)}
+                                    tone="balance"
+                                />
+                            </div>
+                            <p className="text-xs text-gray-500">
+                                Only transactions in the selected dates are listed below. Balance Outstanding (Current) includes complete ledger history, while opening, movement, and closing describe the selected period.
+                            </p>
+                        </div>
+                    )}
 
                     <div className="bg-white rounded-xl shadow-sm border border-gray-100">
                         <div className="flex flex-wrap items-center justify-between gap-3 p-5 border-b border-gray-100">
@@ -549,6 +608,11 @@ const AppTradersModule: React.FC = () => {
                             <div className="flex flex-col items-center justify-center h-40 text-gray-400 bg-white">
                                 <BookOpen size={32} className="mb-2 opacity-50" />
                                 <p>No ledger entries{filtered ? " in this date range" : ""}</p>
+                                {filtered && (
+                                    <p className="mt-1 text-xs text-gray-400">
+                                        Opening, movement, closing, and current balances remain shown above.
+                                    </p>
+                                )}
                             </div>
                         ) : ledger ? (
                             <div className="overflow-x-auto">

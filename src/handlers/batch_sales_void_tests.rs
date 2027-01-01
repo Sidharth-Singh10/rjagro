@@ -629,7 +629,14 @@ async fn void_order_sale_preserves_statement_and_restores_stock_once() {
     )
     .await
     .expect("read pre-void statement");
-    assert_eq!(statement.total_debits, Decimal::from(500));
+    // Lifetime totals and current outstanding include the later void; the
+    // pre-void period still shows the original order debit.
+    assert_eq!(statement.total_debits, Decimal::ZERO);
+    assert_eq!(statement.balance, Decimal::from(-200));
+    assert_eq!(statement.current_balance, Decimal::from(-200));
+    assert_eq!(statement.period_debits, Decimal::from(500));
+    assert_eq!(statement.period_movement, Decimal::from(500));
+    assert_eq!(statement.closing_balance, Decimal::from(500));
     assert_eq!(
         statement
             .entries

@@ -690,6 +690,12 @@ export interface TraderLedgerView {
   total_debits: string;
   total_payments: string;
   balance: string;
+  current_balance?: string;
+  opening_balance?: string;
+  period_debits?: string;
+  period_payments?: string;
+  period_movement?: string;
+  closing_balance?: string;
   entries: TraderLedgerEntryView[];
 }
 
