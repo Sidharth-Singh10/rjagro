@@ -32,6 +32,7 @@ pub mod loans;
 pub mod metric_snapshots;
 pub mod orders;
 pub mod other_expenses;
+pub mod payment_idempotency_keys;
 pub mod post;
 pub mod production_lines;
 pub mod purchase_orders;

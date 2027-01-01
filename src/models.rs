@@ -420,7 +420,11 @@ pub struct CreateTraderPayment {
     pub payment_mode: Option<String>,
     pub reference_number: Option<String>,
     pub notes: Option<String>,
+    /// Accepted for backward compatibility but ignored; the server records the
+    /// authenticated actor from the JWT instead.
     pub created_by: i32,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, FromQueryResult, Serialize)]
@@ -925,6 +929,10 @@ pub struct CreateTraderPaymentPayload {
     /// "cash" | "bank"
     pub payment_mode: String,
     pub screenshot_url: Option<String>,
+    /// Required client-generated UUID; validated by the handler so missing or
+    /// malformed keys return 400 rather than bypassing idempotency.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Deserialize)]

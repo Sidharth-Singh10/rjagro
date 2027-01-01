@@ -706,6 +706,7 @@ export interface CreateTraderPaymentPayload {
   amount: number;
   payment_mode: string;
   screenshot_url?: string;
+  idempotency_key: string;
 }
 
 export interface NewBatchSale {
@@ -828,6 +829,7 @@ export interface TraderPaymentPayload {
   reference_number?: string;
   notes?: string;
   created_by: number;
+  idempotency_key: string;
 }
 
 export interface TraderLedgerEntry {

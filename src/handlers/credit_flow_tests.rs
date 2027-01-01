@@ -193,6 +193,20 @@ CREATE TABLE trader_payments (
     created_by INTEGER,
     txn_group_id TEXT
 );
+CREATE TABLE payment_idempotency_keys (
+    id BLOB PRIMARY KEY,
+    actor_id INTEGER NOT NULL,
+    endpoint TEXT NOT NULL,
+    idempotency_key BLOB NOT NULL,
+    trader_id INTEGER NOT NULL,
+    request_hash TEXT NOT NULL,
+    response_status INTEGER NOT NULL DEFAULT 0,
+    result_id INTEGER,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    completed_at TEXT
+);
+CREATE UNIQUE INDEX idx_payment_idempotency_unique
+    ON payment_idempotency_keys (actor_id, endpoint, idempotency_key);
 "#;
 
 async fn test_db() -> DatabaseConnection {
@@ -406,6 +420,7 @@ async fn app_payment_permissions_and_subject_are_enforced_before_writes() {
         amount: dec("100.00"),
         payment_mode: "cash".to_string(),
         screenshot_url: None,
+        idempotency_key: Some(uuid::Uuid::new_v4().to_string()),
     };
 
     for role in [UserRole::Admin, UserRole::Accountant, UserRole::Supervisor] {
@@ -467,6 +482,7 @@ async fn app_payments_allow_partial_and_full_collections_with_one_pooled_journal
             amount: dec("300.00"),
             payment_mode: "cash".to_string(),
             screenshot_url: Some("https://proof/1".to_string()),
+            idempotency_key: Some(uuid::Uuid::new_v4().to_string()),
         }),
     )
     .await
@@ -484,6 +500,7 @@ async fn app_payments_allow_partial_and_full_collections_with_one_pooled_journal
             amount: dec("200.00"),
             payment_mode: "bank".to_string(),
             screenshot_url: None,
+            idempotency_key: Some(uuid::Uuid::new_v4().to_string()),
         }),
     )
     .await
@@ -566,6 +583,7 @@ async fn app_payments_allow_partial_and_full_collections_with_one_pooled_journal
             amount: dec("10.005"),
             payment_mode: "cash".to_string(),
             screenshot_url: None,
+            idempotency_key: Some(uuid::Uuid::new_v4().to_string()),
         }),
     )
     .await
@@ -594,6 +612,7 @@ async fn app_payment_rolls_back_app_row_receipt_and_journal_if_receipt_write_fai
             amount: dec("300.00"),
             payment_mode: "bank".to_string(),
             screenshot_url: None,
+            idempotency_key: Some(uuid::Uuid::new_v4().to_string()),
         }),
     )
     .await;
@@ -619,6 +638,7 @@ async fn legacy_web_receipt_uses_shared_posting_without_mirroring_into_app_ledge
 
     let receipt = create_trader_payment(
         State(db.clone()),
+        Extension("42".to_string()),
         axum::Json(CreateTraderPayment {
             trader_id: 10,
             amount: dec("125.00"),
@@ -626,7 +646,8 @@ async fn legacy_web_receipt_uses_shared_posting_without_mirroring_into_app_ledge
             payment_mode: Some("cash".to_string()),
             reference_number: Some("WEB-1".to_string()),
             notes: None,
-            created_by: 42,
+            created_by: 999,
+            idempotency_key: Some(uuid::Uuid::new_v4().to_string()),
         }),
     )
     .await
@@ -635,6 +656,7 @@ async fn legacy_web_receipt_uses_shared_posting_without_mirroring_into_app_ledge
     assert_eq!(receipt.trader_id, 10);
     assert_eq!(receipt.amount, dec("125.00"));
     assert_eq!(receipt.payment_mode.as_deref(), Some("cash"));
+    assert_eq!(receipt.created_by, Some(42));
 
     let journal = ledger_entries::Entity::find().all(&db).await.unwrap();
     assert_eq!(journal.len(), 2);
@@ -687,6 +709,7 @@ async fn app_payment_requires_linked_legacy_trader() {
             amount: dec("100.00"),
             payment_mode: "cash".to_string(),
             screenshot_url: None,
+            idempotency_key: Some(uuid::Uuid::new_v4().to_string()),
         }),
     )
     .await;
@@ -874,6 +897,24 @@ CREATE TABLE ledger_entries (
     created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     created_by INTEGER
 );
+CREATE TABLE payment_idempotency_keys (
+    id UUID PRIMARY KEY,
+    actor_id INTEGER NOT NULL,
+    endpoint VARCHAR(100) NOT NULL,
+    idempotency_key UUID NOT NULL,
+    trader_id INTEGER NOT NULL,
+    request_hash CHAR(64) NOT NULL,
+    response_status INTEGER NOT NULL DEFAULT 0,
+    result_id INTEGER,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    completed_at TIMESTAMPTZ,
+    CONSTRAINT payment_idempotency_actor_endpoint_key_key UNIQUE (actor_id, endpoint, idempotency_key),
+    CONSTRAINT payment_idempotency_key_not_nil CHECK (idempotency_key <> '00000000-0000-0000-0000-000000000000'::UUID),
+    CONSTRAINT payment_idempotency_response_hash_len CHECK (char_length(request_hash) = 64),
+    CONSTRAINT payment_idempotency_result_positive CHECK (result_id IS NULL OR result_id > 0)
+);
+CREATE INDEX idx_payment_idempotency_actor_trader_created
+    ON payment_idempotency_keys (actor_id, trader_id, created_at);
 "#;
 
 struct TempPostgres {
@@ -1069,6 +1110,7 @@ async fn concurrent_app_payments_sharing_accounts_with_fk_do_not_deadlock_or_los
                     amount,
                     payment_mode: "cash".to_string(),
                     screenshot_url: None,
+                    idempotency_key: Some(uuid::Uuid::new_v4().to_string()),
                 }),
             ),
             create_trader_payment_handler(
@@ -1080,6 +1122,7 @@ async fn concurrent_app_payments_sharing_accounts_with_fk_do_not_deadlock_or_los
                     amount,
                     payment_mode: "bank".to_string(),
                     screenshot_url: None,
+                    idempotency_key: Some(uuid::Uuid::new_v4().to_string()),
                 }),
             )
         );
@@ -1114,6 +1157,14 @@ async fn concurrent_app_payments_sharing_accounts_with_fk_do_not_deadlock_or_los
     assert_eq!(
         ledger_entries::Entity::find().all(&db).await.unwrap().len(),
         80
+    );
+    assert_eq!(
+        entity::payment_idempotency_keys::Entity::find()
+            .all(&db)
+            .await
+            .unwrap()
+            .len(),
+        40
     );
 
     let _ = db.close().await;

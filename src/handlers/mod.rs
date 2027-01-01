@@ -30,5 +30,7 @@ pub mod trader_ledger;
 pub mod traders;
 pub mod visibility;
 
+pub mod payment_idempotency;
+
 #[cfg(test)]
 mod credit_flow_tests;

@@ -7,10 +7,14 @@ use entity::{app_traders, orders, trader_ledger_entries, traders};
 use sea_orm::prelude::Decimal;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
-    QueryFilter, Set, TransactionTrait,
+    QueryFilter, Set,
 };
 use uuid::Uuid;
 
+use crate::handlers::payment_idempotency::{
+    claim_payment, complete_and_commit, ledger_payment_fingerprint, parse_actor_id,
+    parse_idempotency_key, rollback, ClaimOutcome, PaymentClaim, ENDPOINT_LEDGER_PAYMENT,
+};
 use crate::handlers::traders::{insert_trader_payment_record, post_trader_payment_journal};
 
 use crate::models::{
@@ -39,7 +43,7 @@ fn authorize_ledger_read(role: &UserRole, sub: &str, trader_id: i32) -> Result<(
 
 /// Only staff may record/finalize trader payments; Traders cannot write to the ledger,
 /// not even for their own trader account.
-fn authorize_payment_write(role: &UserRole) -> Result<(), StatusCode> {
+pub(crate) fn authorize_payment_write(role: &UserRole) -> Result<(), StatusCode> {
     match role {
         UserRole::Admin | UserRole::Accountant | UserRole::Supervisor => Ok(()),
         UserRole::Trader => Err(StatusCode::FORBIDDEN),
@@ -93,7 +97,8 @@ pub async fn create_trader_payment_handler(
 ) -> Result<Json<LedgerEntryView>, StatusCode> {
     // Deny forbidden writes before any database access (or subject parsing).
     authorize_payment_write(&role)?;
-    let actor_id = sub.parse::<i32>().map_err(|_| StatusCode::UNAUTHORIZED)?;
+    let actor_id = parse_actor_id(&sub)?;
+    let idempotency_key = parse_idempotency_key(payload.idempotency_key.as_deref())?;
 
     if payload.amount <= Decimal::ZERO {
         return Err(StatusCode::BAD_REQUEST);
@@ -110,22 +115,48 @@ pub async fn create_trader_payment_handler(
         _ => return Err(StatusCode::BAD_REQUEST),
     };
 
-    let txn = db
-        .begin()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let request_hash = ledger_payment_fingerprint(
+        trader_id,
+        payload.amount,
+        mode_text,
+        payload.screenshot_url.as_deref(),
+    );
+    let claim = PaymentClaim {
+        actor_id,
+        endpoint: ENDPOINT_LEDGER_PAYMENT,
+        idempotency_key,
+        trader_id,
+        request_hash,
+    };
 
-    match post_app_ledger_payment(&txn, trader_id, actor_id, &payload, amount, mode, mode_text)
-        .await
-    {
-        Ok(view) => {
-            txn.commit()
+    let (txn, claim_id) = match claim_payment(&db, &claim).await? {
+        ClaimOutcome::Replay { result_id } => {
+            let entry = trader_ledger_entries::Entity::find_by_id(result_id)
+                .one(&db)
                 .await
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            return Ok(Json(ledger_entry_view_from_model(&entry)));
+        }
+        ClaimOutcome::Claimed { txn, claim_id } => (txn, claim_id),
+    };
+
+    let effect = async {
+        let view =
+            post_app_ledger_payment(&txn, trader_id, actor_id, &payload, amount, mode, mode_text)
+                .await?;
+        let result_id = view.id.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok::<_, StatusCode>((result_id, view))
+    }
+    .await;
+
+    match effect {
+        Ok((result_id, view)) => {
+            complete_and_commit(txn, claim_id, result_id).await?;
             Ok(Json(view))
         }
         Err(status) => {
-            let _ = txn.rollback().await;
+            rollback(txn).await;
             Err(status)
         }
     }
@@ -208,6 +239,19 @@ async fn post_app_ledger_payment(
         screenshot_url: entry.screenshot_url,
         created_at: entry.created_at,
     })
+}
+
+fn ledger_entry_view_from_model(entry: &trader_ledger_entries::Model) -> LedgerEntryView {
+    LedgerEntryView {
+        id: Some(entry.id),
+        order_id: entry.order_id,
+        inquiry_number: None,
+        entry_type: "payment".to_string(),
+        amount: entry.amount,
+        payment_mode: Some(payment_mode_str(entry.payment_mode.clone())),
+        screenshot_url: entry.screenshot_url.clone(),
+        created_at: entry.created_at,
+    }
 }
 
 /// Debits are derived from CONFIRMED orders; payments come from the
@@ -393,11 +437,14 @@ mod tests {
         Database::connect(opt).await.expect("lazy connection")
     }
 
+    const KEY: &str = "3f4c3f7e-9d2a-4c5b-8a11-7b2f9d0e1a2b";
+
     fn payment_payload() -> CreateTraderPaymentPayload {
         CreateTraderPaymentPayload {
             amount: Decimal::from(100),
             payment_mode: "cash".to_string(),
             screenshot_url: None,
+            idempotency_key: Some(KEY.to_string()),
         }
     }
 
@@ -451,7 +498,7 @@ mod tests {
                 Json(payment_payload()),
             )
             .await;
-            // Authorization passes; the unreachable DB then fails to start the transaction.
+            // Authorization/key validation pass; the unreachable DB fails to claim the idempotency key.
             assert_eq!(result.map(|_| ()), Err(StatusCode::INTERNAL_SERVER_ERROR));
         }
     }

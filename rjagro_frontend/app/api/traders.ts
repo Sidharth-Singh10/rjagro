@@ -68,30 +68,12 @@ export const fetchTraderLedger = async (traderId: number): Promise<any[]> => {
 }
 
 export const handleAddTraderPayment = async (
-  payload: TraderPaymentPayload,
-  setLoading: (loading: boolean) => void,
-  onSuccess?: () => void
-) => {
-  if (!payload.trader_id || !payload.amount || !payload.payment_date) {
-    toast.error("Please fill in all required payment fields");
-    return;
+  payload: TraderPaymentPayload
+): Promise<void> => {
+  if (!payload.trader_id || !payload.amount || !payload.payment_date || !payload.idempotency_key) {
+    throw new Error("Please fill in all required payment fields");
   }
-
-  // forgot to invalidate cache here?
-  setLoading(true);
-
-  try {
-    await api.post('/insert/trader_payment', payload);
-    toast.success("Payment recorded successfully!");
-
-    if (onSuccess) onSuccess();
-
-  } catch (error) {
-    console.error("Error recording payment:", error);
-    toast.error("Error recording payment");
-  } finally {
-    setLoading(false);
-  }
+  await api.post('/insert/trader_payment', payload);
 };
 
 
