@@ -159,6 +159,8 @@ export interface Batch {
   activated_at?: string | null;
   closed_at?: string | null;
   farm?: Farm | null;
+  bird_ledger_reconciled_at?: string | null;
+  bird_ledger_opening_count?: number | null;
 }
 
 export interface Farm {

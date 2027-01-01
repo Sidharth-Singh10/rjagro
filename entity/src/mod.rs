@@ -10,6 +10,7 @@ pub mod audit_log;
 pub mod backup_runs;
 pub mod batch_allocation_lines;
 pub mod batch_allocations;
+pub mod batch_bird_movements;
 pub mod batch_closure_summary;
 pub mod batch_requirements;
 pub mod batch_sale_voids;

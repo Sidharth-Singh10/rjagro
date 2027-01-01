@@ -1,3 +1,6 @@
+use crate::handlers::bird_ledger::{
+    apply_bird_movement, BirdLedgerError, BirdMovementInput, BirdMovementKind,
+};
 use std::collections::HashMap;
 
 use crate::consts::{has_at_most_two_decimals, round_money};
@@ -461,6 +464,36 @@ async fn close_order_in_txn(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    // Deduct live birds through the same ledger path used by direct web sales.
+    if let Err(e) = apply_bird_movement(
+        txn,
+        BirdMovementInput {
+            batch_id: order.batch_id,
+            kind: BirdMovementKind::Sale,
+            delta: -payload.actual_birds,
+            movement_date: Utc::now().date_naive(),
+            actor_id: Some(actor_id),
+            source_table: "batch_sales",
+            source_id: inserted_sale.id,
+            reverses_movement_id: None,
+            notes: format!(
+                "Supervisor close of order #{}: {} birds (sale #{})",
+                order.order_id, payload.actual_birds, inserted_sale.id
+            ),
+        },
+    )
+    .await
+    {
+        return Err(match e {
+            BirdLedgerError::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            BirdLedgerError::InsufficientStock { .. }
+            | BirdLedgerError::Unreconciled(_)
+            | BirdLedgerError::DuplicateSource { .. }
+            | BirdLedgerError::AlreadyReversed { .. } => StatusCode::CONFLICT,
+            _ => StatusCode::BAD_REQUEST,
+        });
+    }
+
     // Reuse the batch-sale helper: posts Dr 110 / Cr 108 and updates balances.
     // The trader's due is derived once from this CONFIRMED order; do not insert
     // a manual trader_ledger_entries debit here or it would double-charge.
@@ -468,14 +501,9 @@ async fn close_order_in_txn(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    update_batch_financials(
-        txn,
-        order.batch_id,
-        total_amount,
-        Decimal::from(payload.actual_birds),
-    )
-    .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    update_batch_financials(txn, order.batch_id, total_amount)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     Ok(updated)
 }

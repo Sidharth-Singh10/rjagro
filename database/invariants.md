@@ -261,3 +261,31 @@ WHERE t.type = 'debit'
 **Status:** implemented offline with unit tests; not yet verified against live
 data (no live database access in this task). Reconciliation queries for legacy
 or ambiguous rows are in `database/history/2027-01-01-batch-sale-voids.md`.
+
+## INV-9 — Batch bird balance matches append-only ledger
+
+**Statement:** For every reconciled batch, `batches.current_bird_count` equals
+the sum of signed `batch_bird_movements.qty_change` (including any non-zero
+`opening`/`initial` movement), never goes negative, and each source has at most
+one movement of a given type.
+
+**Evidence:** `src/handlers/bird_ledger.rs`, `batch_bird_ledger_schema_additions.sql`.
+
+**Verification SQL:**
+
+```sql
+SELECT b.batch_id, b.current_bird_count, COALESCE(m.ledger_net, 0) AS ledger_net
+FROM batches b
+LEFT JOIN (
+    SELECT batch_id, SUM(qty_change) AS ledger_net
+    FROM batch_bird_movements
+    GROUP BY batch_id
+) m ON m.batch_id = b.batch_id
+WHERE b.bird_ledger_reconciled_at IS NOT NULL
+  AND b.current_bird_count <> COALESCE(m.ledger_net, 0);
+
+SELECT batch_id FROM batches WHERE current_bird_count < 0;
+```
+
+**Status:** needs verification — run after applying the additive migration and
+reconciling existing batches in a maintenance window.
