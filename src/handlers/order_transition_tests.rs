@@ -1270,6 +1270,7 @@ async fn concurrent_close_and_collection_keep_receivable_lock_order() {
                 Extension(actor),
                 Extension(UserRole::Supervisor),
                 Json(CreateTraderPaymentPayload {
+                    idempotency_key: Some(uuid::Uuid::new_v4().to_string()),
                     amount: dec("50.00"),
                     payment_mode: "cash".to_string(),
                     screenshot_url: None,
