@@ -76,7 +76,10 @@ export const handleApproveRequirement = async (
       allocated_by: user_id || 1, // fallback
     };
 
-    await api.post("/admin/approve_batch_requirement", payload);
+    await api.post(
+      `/admin/approve_batch_requirement/${payload.requirement_id}`,
+      payload
+    );
 
     toast.success(`Requirement #${requirement.requirement_id} approved!`);
 

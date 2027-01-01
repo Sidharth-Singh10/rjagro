@@ -1,11 +1,27 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { X, CreditCard, Receipt, Plus, ArrowLeft, Save, BookOpen, TrendingUp } from 'lucide-react';
+import { toast } from 'react-toastify';
 import { EntryType } from '@/app/types/enums';
 import { TraderLedgerEntry, TraderPayment, TraderReceivable } from '@/app/types/interfaces';
 import { fetchTraderLedger, fetchTraderPayments, fetchTraderReceivable, handleAddTraderPayment } from '@/app/api/traders';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useAuth } from '@/app/hooks/useAuth';
+import {
+    ENDPOINT_LEGACY_TRADER_PAYMENT,
+    discardPendingPaymentIntent,
+    getPaymentIntentStorageStatus,
+    listPendingPaymentIntents,
+    paymentFailureIsAmbiguous,
+    paymentFailureKeepsPendingIntent,
+    paymentPayloadFingerprint,
+    releasePaymentIntent,
+    reservePaymentIntent,
+    withPaymentLock,
+    type PaymentIntentStorageStatus,
+    type PendingPaymentIntent,
+} from '@/app/utils/payment_idempotency';
 
 interface TraderDetailsModalProps {
     traderId: number | null;
@@ -168,7 +184,12 @@ const PaymentForm = ({ traderId, onSuccess, onCancel }: {
     onSuccess: () => void,
     onCancel: () => void
 }) => {
+    const { user } = useAuth();
     const [loading, setLoading] = useState(false);
+    const [pendingIntents, setPendingIntents] = useState<PendingPaymentIntent[]>([]);
+    const [storageStatus, setStorageStatus] = useState<PaymentIntentStorageStatus>("ok");
+    const [confirmingDiscard, setConfirmingDiscard] = useState(false);
+    const [discardAcknowledged, setDiscardAcknowledged] = useState(false);
     const [formData, setFormData] = useState({
         amount: '',
         payment_date: new Date().toISOString().split('T')[0],
@@ -176,6 +197,40 @@ const PaymentForm = ({ traderId, onSuccess, onCancel }: {
         reference_number: '',
         notes: ''
     });
+
+    useEffect(() => {
+        setConfirmingDiscard(false);
+        setDiscardAcknowledged(false);
+        if (!user?.user_id) {
+            setPendingIntents([]);
+            setStorageStatus("ok");
+            return;
+        }
+        const scope = {
+            actorId: user.user_id,
+            endpoint: ENDPOINT_LEGACY_TRADER_PAYMENT,
+            traderId,
+        };
+        const status = getPaymentIntentStorageStatus(scope);
+        setStorageStatus(status);
+        setPendingIntents(status === "ok" ? listPendingPaymentIntents(scope) : []);
+    }, [traderId, user?.user_id]);
+
+    const refreshPendingState = () => {
+        if (!user?.user_id) {
+            setPendingIntents([]);
+            setStorageStatus("ok");
+            return;
+        }
+        const scope = {
+            actorId: user.user_id,
+            endpoint: ENDPOINT_LEGACY_TRADER_PAYMENT,
+            traderId,
+        };
+        const status = getPaymentIntentStorageStatus(scope);
+        setStorageStatus(status);
+        setPendingIntents(status === "ok" ? listPendingPaymentIntents(scope) : []);
+    };
 
     const handleAmountChange = (e: React.ChangeEvent<HTMLInputElement>) => {
         const val = e.target.value.replace(/,/g, '');
@@ -186,20 +241,183 @@ const PaymentForm = ({ traderId, onSuccess, onCancel }: {
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        const payload = {
+        if (loading) return;
+        const amountNumber = Number(formData.amount);
+        if (!formData.amount || !Number.isFinite(amountNumber) || amountNumber <= 0) {
+            toast.error("Please enter a valid payment amount");
+            return;
+        }
+        if (!formData.payment_date) {
+            toast.error("Please select a payment date");
+            return;
+        }
+        const actorId = user?.user_id;
+        if (!actorId) {
+            toast.error("Sign in again to record a payment");
+            return;
+        }
+        const scope = {
+            actorId,
+            endpoint: ENDPOINT_LEGACY_TRADER_PAYMENT,
+            traderId,
+        };
+        const payloadBase = {
             trader_id: traderId,
-            amount: Number(formData.amount),
+            amount: amountNumber,
             payment_date: formData.payment_date,
             payment_mode: formData.payment_mode,
             reference_number: formData.reference_number,
             notes: formData.notes,
-            created_by: 1 // Adjust based on your auth context
         };
-        await handleAddTraderPayment(payload, setLoading, onSuccess);
+        const fingerprint = paymentPayloadFingerprint(payloadBase);
+        await withPaymentLock(scope, async () => {
+            const reservation = reservePaymentIntent(scope, fingerprint);
+            if (reservation.status === "missing_actor") {
+                toast.error("Sign in again to record a payment");
+                return;
+            }
+            if (reservation.status === "storage_error") {
+                setStorageStatus(reservation.reason);
+                setPendingIntents([]);
+                toast.error(
+                    reservation.reason === "corrupt"
+                        ? "Saved payment progress is corrupted. No payment was sent; repair browser storage before trying again."
+                        : "Browser storage is unavailable, so payment progress cannot be kept safely. No payment was sent."
+                );
+                return;
+            }
+            if (reservation.status === "pending_resolution_required") {
+                setPendingIntents(reservation.pending);
+                toast.error("Resolve the pending payment attempt below before recording a changed or new payment.");
+                return;
+            }
+            const idempotencyKey = reservation.idempotencyKey;
+            refreshPendingState();
+            setLoading(true);
+            try {
+                await handleAddTraderPayment({
+                    ...payloadBase,
+                    created_by: actorId,
+                    idempotency_key: idempotencyKey,
+                });
+                releasePaymentIntent(scope, idempotencyKey);
+                refreshPendingState();
+                toast.success("Payment recorded successfully!");
+                onSuccess();
+            } catch (error) {
+                const ambiguous = paymentFailureIsAmbiguous(error);
+                const keepsPending = paymentFailureKeepsPendingIntent(error);
+                if (!keepsPending) {
+                    releasePaymentIntent(scope, idempotencyKey);
+                }
+                refreshPendingState();
+                if (ambiguous) {
+                    toast.error("Payment outcome is unknown. Retry identical details safely (same idempotency key); check the receipt before discarding.");
+                } else if (keepsPending) {
+                    toast.error("Payment was not recorded, but the pending idempotency key was kept for a safe identical retry.");
+                } else {
+                    toast.error("Error recording payment");
+                }
+                console.error("Error recording payment:", error);
+            } finally {
+                setLoading(false);
+            }
+        }, message => toast.error(message));
     };
 
     return (
         <form onSubmit={handleSubmit} className="bg-white p-6 rounded-lg shadow-sm border border-gray-200">
+            {storageStatus !== "ok" && (
+                <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                    Payment progress storage is {storageStatus}. For safety no payment can be submitted until browser storage is available and uncorrupted.
+                </div>
+            )}
+            {pendingIntents.length > 0 && (
+                <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                            {pendingIntents.length > 1
+                                ? `${pendingIntents.length} previous payment attempts are unresolved.`
+                                : "A previous payment attempt may not have completed."} Retrying identical details reuses its idempotency key; new or changed details are blocked until pending attempts are resolved.
+                        </span>
+                        {!confirmingDiscard && (
+                            <button
+                                type="button"
+                                disabled={loading}
+                                onClick={() => {
+                                    if (loading) return;
+                                    setConfirmingDiscard(true);
+                                    setDiscardAcknowledged(false);
+                                }}
+                                className="font-medium underline disabled:opacity-50"
+                            >
+                                Review pending attempt{pendingIntents.length > 1 ? "s" : ""}
+                            </button>
+                        )}
+                    </div>
+                    {confirmingDiscard && (
+                        <div className="mt-3 border-t border-amber-200 pt-3">
+                            <p>
+                                Check the trader ledger/receipt first. Discarding does not undo a payment that already committed; it only abandons the saved key(s) and allows a new payment, which may duplicate an earlier successful one.
+                            </p>
+                            <label className="mt-2 flex items-start gap-2 font-medium">
+                                <input
+                                    type="checkbox"
+                                    checked={discardAcknowledged}
+                                    disabled={loading}
+                                    onChange={(e) => setDiscardAcknowledged(e.target.checked)}
+                                />
+                                I checked the ledger/receipt and understand the discard risk.
+                            </label>
+                            <div className="mt-2 flex gap-2">
+                                <button
+                                    type="button"
+                                    disabled={loading || !discardAcknowledged}
+                                    onClick={() => {
+                                        if (loading || !discardAcknowledged) return;
+                                        const actorId = user?.user_id;
+                                        if (!actorId) return;
+                                        const scope = {
+                                            actorId,
+                                            endpoint: ENDPOINT_LEGACY_TRADER_PAYMENT,
+                                            traderId,
+                                        };
+                                        void withPaymentLock(scope, async () => {
+                                          for (const attempt of pendingIntents) {
+                                              if (!discardPendingPaymentIntent(scope, attempt.fingerprint)) {
+                                                  refreshPendingState();
+                                                  toast.error("Could not safely discard the pending attempt from browser storage.");
+                                                  return;
+                                              }
+                                          }
+                                          refreshPendingState();
+                                        }, message => toast.error(message));
+                                        setConfirmingDiscard(false);
+                                        setDiscardAcknowledged(false);
+                                        refreshPendingState();
+                                    }}
+                                    className="rounded bg-amber-700 px-2 py-1 font-semibold text-white disabled:opacity-50"
+                                >
+                                    {pendingIntents.length > 1
+                                        ? `Confirm discard all ${pendingIntents.length} pending attempts`
+                                        : "Confirm discard pending attempt"}
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={loading}
+                                    onClick={() => {
+                                        setConfirmingDiscard(false);
+                                        setDiscardAcknowledged(false);
+                                    }}
+                                    className="rounded border border-amber-300 px-2 py-1 disabled:opacity-50"
+                                >
+                                    Cancel
+                                </button>
+                            </div>
+                        </div>
+                    )}
+                </div>
+            )}
             <h3 className="text-lg font-medium text-gray-900 mb-4">Record Payment from Trader</h3>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 <div className="col-span-2 md:col-span-1">

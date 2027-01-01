@@ -1,6 +1,10 @@
 use crate::consts::CASH_ACCOUNT_ID;
 use crate::consts::RECEIVABLE_ACCOUNT_ID;
 use crate::consts::REVENUE_ACCOUNT_ID;
+use crate::handlers::bird_ledger::{
+    apply_bird_movement, lock_reconciled_batch, reverse_if_ledgered, BirdLedgerError,
+    BirdMovementInput, BirdMovementKind,
+};
 use crate::handlers::purchases::internal_error;
 use crate::handlers::purchases::{update_account_balance, update_account_balances};
 use crate::handlers::trader_app::order_status_str;
@@ -14,6 +18,7 @@ use entity::batch_allocation_lines;
 use entity::batch_closure_summary;
 use entity::batch_sale_voids;
 use entity::batch_sales;
+use entity::batches;
 use entity::ledger_entries;
 use entity::sea_orm_active_enums::{LedgerEntryType, OrderStatus, PaymentType, UserRole};
 use entity::stock_returns;
@@ -70,20 +75,29 @@ pub(crate) async fn voided_sale_ids<C: ConnectionTrait>(
 
 pub async fn create_batch_sale(
     State(db): State<DatabaseConnection>,
+    Extension(sub): Extension<String>,
     Json(payload): Json<CreateBatchSale>,
 ) -> Result<Json<batch_sales::Model>, StatusCode> {
+    let actor_id = sub.parse::<i32>().map_err(|_| StatusCode::UNAUTHORIZED)?;
     let txn = db.begin().await.map_err(|err| {
         eprintln!("Failed to start transaction: {:?}", err);
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
+    let sale_birds = whole_positive_i32(payload.quantity).map_err(|_| StatusCode::BAD_REQUEST)?;
+    lock_reconciled_batch(&txn, payload.batch_id)
+        .await
+        .map_err(|e| bird_error_status(&e))?;
     // Sale values have unrestricted scale, while journal and debit rows store paise.
     // Round once so a later exact reversal always matches the posted amount.
-    let computed_value = payload.avg_weight.checked_mul(payload.rate)
+    let computed_value = payload
+        .avg_weight
+        .checked_mul(payload.rate)
         .map(crate::consts::round_money)
         .ok_or(StatusCode::BAD_REQUEST)?;
-    if payload.avg_weight <= Decimal::ZERO || payload.rate <= Decimal::ZERO
-        || computed_value <= Decimal::ZERO || whole_positive_i32(payload.quantity).is_err()
+    if payload.avg_weight <= Decimal::ZERO
+        || payload.rate <= Decimal::ZERO
+        || computed_value <= Decimal::ZERO
     {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -135,6 +149,29 @@ pub async fn create_batch_sale(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
+    // Deduct live birds through the shared append-only ledger. Any failure
+    // rolls back the sale, trader debit, ledger entries and summary together.
+    if let Err(e) = apply_bird_movement(
+        &txn,
+        BirdMovementInput {
+            batch_id: payload.batch_id,
+            kind: BirdMovementKind::Sale,
+            delta: -sale_birds,
+            movement_date: payload.sale_date,
+            actor_id: Some(actor_id),
+            source_table: "batch_sales",
+            source_id: inserted_sale.id,
+            reverses_movement_id: None,
+            notes: format!("Sale #{} of {} birds", inserted_sale.id, sale_birds),
+        },
+    )
+    .await
+    {
+        eprintln!("Failed to record bird sale movement: {}", e);
+        let _ = txn.rollback().await;
+        return Err(bird_error_status(&e));
+    }
+
     // For receivable sales to an app trader, post a debit to their per-trader
     // ledger so the sale shows up in the trader/supervisor mobile apps. The
     // explicit batch_sale_id is what a later void uses to identify this debit
@@ -161,17 +198,14 @@ pub async fn create_batch_sale(
         }
     }
 
-    if let Err(err_status) =
-        insert_batch_sales_ledger_entries(&txn, &inserted_sale, payload.created_by).await
+    if let Err(err_status) = insert_batch_sales_ledger_entries(&txn, &inserted_sale, actor_id).await
     {
         eprintln!("Failed to insert ledger entries for sale: {:?}", err_status);
         txn.rollback().await.ok();
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    if let Err(err) =
-        update_batch_financials(&txn, payload.batch_id, computed_value, payload.quantity).await
-    {
+    if let Err(err) = update_batch_financials(&txn, payload.batch_id, computed_value).await {
         eprintln!("Failed to update batch financials: {:?}", err);
         txn.rollback().await.ok();
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
@@ -189,32 +223,42 @@ pub(crate) async fn update_batch_financials(
     txn: &sea_orm::DatabaseTransaction,
     batch_id: i32,
     added_value: Decimal,
-    quantity: Decimal,
 ) -> Result<(), sea_orm::DbErr> {
-    if let Some(batch) = batch_closure_summary::Entity::find()
+    if let Some(summary) = batch_closure_summary::Entity::find()
         .filter(batch_closure_summary::Column::BatchId.eq(batch_id))
         .lock_exclusive()
         .one(txn)
         .await?
     {
-        let mut active: batch_closure_summary::ActiveModel = batch.into();
-        let current_count = active.available_chicken_count.unwrap();
-        let quantity_to_subtract = quantity.to_i32().unwrap();
-        if current_count < quantity_to_subtract {
-            return Err(sea_orm::DbErr::Custom(
-                "Available chicken count would become negative".to_string(),
-            ));
-        }
+        let batch = batches::Entity::find_by_id(batch_id)
+            .one(txn)
+            .await?
+            .ok_or_else(|| sea_orm::DbErr::Custom(format!("Batch {} not found", batch_id)))?;
+        let mut active: batch_closure_summary::ActiveModel = summary.into();
         let new_revenue = active.revenue.unwrap() + added_value;
         let total_expenses = compute_total_expenses(txn, batch_id).await?;
         active.revenue = Set(new_revenue);
         active.gross_profit = Set(new_revenue - total_expenses);
-        active.available_chicken_count = Set(current_count - quantity_to_subtract);
+        // Summary stock is derived from the authoritative live stock; it is
+        // never decremented from a stale client payload.
+        active.available_chicken_count = Set(batch.current_bird_count);
+        active.initial_chicken_count = Set(batch.initial_bird_count);
 
         active.update(txn).await?;
     }
 
     Ok(())
+}
+
+fn bird_error_status(err: &BirdLedgerError) -> StatusCode {
+    match err {
+        BirdLedgerError::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        BirdLedgerError::InsufficientStock { .. }
+        | BirdLedgerError::Unreconciled(_)
+        | BirdLedgerError::DuplicateSource { .. }
+        | BirdLedgerError::AlreadyReversed { .. } => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_REQUEST,
+    }
 }
 
 pub async fn insert_batch_sales_ledger_entries<C: TransactionTrait + sea_orm::ConnectionTrait>(
@@ -498,7 +542,8 @@ async fn void_batch_sale_in_txn(
 ) -> Result<batch_sale_voids::Model, StatusCode> {
     // 0. Discover the owning batch without locking, then acquire locks in the
     // shared order: batch -> sale -> order -> accounts ascending -> summary.
-    // FOR NO KEY UPDATE is used because these rows are FK targets.
+    // Take the final stock lock up front so a void never needs a lock
+    // upgrade while holding the journal accounts.
     let batch_id: i32 = {
         let row = txn
             .query_one(Statement::from_sql_and_values(
@@ -513,16 +558,9 @@ async fn void_batch_sale_in_txn(
             .map_err(internal_error("decode batch id for sale void"))?
     };
 
-    if !lock_row_no_key(
-        txn,
-        "SELECT batch_id FROM batches WHERE batch_id = $1 FOR NO KEY UPDATE",
-        batch_id,
-        "lock owning batch for sale void",
-    )
-    .await?
-    {
-        return Err(StatusCode::CONFLICT);
-    }
+    lock_reconciled_batch(txn, batch_id)
+        .await
+        .map_err(|e| bird_error_status(&e))?;
 
     if !lock_row_no_key(
         txn,
@@ -690,7 +728,9 @@ async fn void_batch_sale_in_txn(
             .filter(trader_ledger_entries::Column::BatchSaleId.eq(Some(sale_id)))
             .all(txn)
             .await
-            .map_err(internal_error("check unexpected manual debit on direct sale"))?;
+            .map_err(internal_error(
+                "check unexpected manual debit on direct sale",
+            ))?;
         if !linked.is_empty() {
             return Err(StatusCode::CONFLICT);
         }
@@ -741,19 +781,22 @@ async fn void_batch_sale_in_txn(
         None
     };
 
-    let summary_qty = if let Some(ref summary) = summary {
-        if summary.revenue < sale.value {
-            return Err(StatusCode::CONFLICT);
-        }
-        let qty = whole_positive_i32(sale.quantity)?;
-        summary
-            .available_chicken_count
-            .checked_add(qty)
-            .ok_or(StatusCode::CONFLICT)?;
-        Some(qty)
-    } else {
-        None
-    };
+    if summary.as_ref().is_some_and(|row| row.revenue < sale.value) {
+        return Err(StatusCode::CONFLICT);
+    }
+    // The opening reconciliation already includes pre-ledger sales. Never
+    // manufacture a stock adjustment for a sale without a movement.
+    reverse_if_ledgered(
+        txn,
+        batch_id,
+        "batch_sales",
+        sale_id,
+        Some(actor_id),
+        Utc::now().date_naive(),
+        format!("Void of sale #{sale_id}: {reason}"),
+    )
+    .await
+    .map_err(|e| bird_error_status(&e))?;
 
     // 7. Append the immutable void record.
     let voided_at: chrono::DateTime<chrono::FixedOffset> = Utc::now().into();
@@ -852,16 +895,13 @@ async fn void_batch_sale_in_txn(
 
     // 10. Restore stock and recompute batch revenue/profit once.
     if let Some(summary) = summary {
-        let qty = summary_qty.expect("validated with summary");
         let total_expenses = compute_total_expenses(txn, sale.batch_id)
             .await
             .map_err(internal_error("compute batch expenses for sale void"))?;
         let new_revenue = summary.revenue - sale.value;
-        let new_available = summary.available_chicken_count + qty;
         let mut active: batch_closure_summary::ActiveModel = summary.into();
         active.revenue = Set(new_revenue);
         active.gross_profit = Set(new_revenue - total_expenses);
-        active.available_chicken_count = Set(new_available);
         active
             .update(txn)
             .await

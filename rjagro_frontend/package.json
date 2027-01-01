@@ -7,6 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "next lint",
+    "test:idempotency": "node --test app/utils/payment_idempotency.test.mjs",
     "parse:rates": "node scripts/parse_rate_tracker.mjs",
     "build:events": "node scripts/build_event_calendar.mjs",
     "validate:events": "node scripts/validate_event_calendar.mjs",

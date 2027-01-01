@@ -20,6 +20,7 @@ pub async fn get_visibility_handler(Extension(role): Extension<UserRole>) -> imp
             "items",
             "bird_count_history",
             "bird_sell_history",
+            "batch_bird_movements",
         ],
     );
 

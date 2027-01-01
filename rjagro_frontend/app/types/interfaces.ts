@@ -159,6 +159,8 @@ export interface Batch {
   activated_at?: string | null;
   closed_at?: string | null;
   farm?: Farm | null;
+  bird_ledger_reconciled_at?: string | null;
+  bird_ledger_opening_count?: number | null;
 }
 
 export interface Farm {
@@ -706,6 +708,7 @@ export interface CreateTraderPaymentPayload {
   amount: number;
   payment_mode: string;
   screenshot_url?: string;
+  idempotency_key: string;
 }
 
 export interface NewBatchSale {
@@ -828,6 +831,7 @@ export interface TraderPaymentPayload {
   reference_number?: string;
   notes?: string;
   created_by: number;
+  idempotency_key: string;
 }
 
 export interface TraderLedgerEntry {

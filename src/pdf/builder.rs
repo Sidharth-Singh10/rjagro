@@ -150,11 +150,15 @@ pub fn calculate_batch_expenses(ctx: BatchExpensesCalculationContext) -> BatchEx
     let chicks_cost = net_chicks * Decimal::from(35);
 
     // 3. Mortality Calculations
-    let total_birds_sold = ctx.sales_info.total_birds_sold;
-    let bird_shortage = ctx.input.bird_shortage;
-
-    // Formula: net_chicks - sold - shortage
-    let cum_mortality = net_chicks - total_birds_sold - bird_shortage;
+    // Use explicitly recorded deaths from bird_count_history. Do not infer
+    // mortality from initial - sold - shortage: live/returned birds are not
+    // deaths, and old batches without reconciled stock must not have mortality
+    // fabricated for them.
+    let cum_mortality: Decimal = ctx
+        .bird_history
+        .iter()
+        .map(|record| Decimal::from(record.deaths))
+        .sum();
 
     // Total Mortality %
     let total_mortality_per = if net_chicks > zero {
