@@ -4,6 +4,7 @@ pub use super::app_supervisors::Entity as AppSupervisors;
 pub use super::app_traders::Entity as AppTraders;
 pub use super::audit_log::Entity as AuditLog;
 pub use super::batch_allocations::Entity as BatchAllocations;
+pub use super::batch_bird_movements::Entity as BatchBirdMovements;
 pub use super::batch_requirements::Entity as BatchRequirements;
 pub use super::batch_sale_voids::Entity as BatchSaleVoids;
 pub use super::batches::Entity as Batches;

@@ -1,3 +1,7 @@
+use crate::handlers::bird_ledger::{
+    apply_bird_movement, lock_inventory_row, lock_stock_receipt_row, whole_nonnegative_i32,
+    whole_positive_i32, BirdLedgerError, BirdMovementInput, BirdMovementKind,
+};
 use crate::handlers::lot_valuation::relieve_lot;
 use crate::handlers::order_transitions::expire_pending_orders_for_batch;
 use crate::models::{ActivateBatchPayload, CreateBatch, CreateFarmBatch};
@@ -15,7 +19,6 @@ use entity::farms;
 use entity::inventory;
 use entity::inventory_movements;
 use entity::items;
-use entity::ledger_accounts;
 use entity::ledger_entries;
 use entity::production_lines;
 use entity::sea_orm_active_enums::BatchStatus;
@@ -23,7 +26,6 @@ use entity::sea_orm_active_enums::ItemCategory;
 use entity::sea_orm_active_enums::MovementType;
 use entity::sea_orm_active_enums::RequirementStatus;
 use entity::stock_receipts;
-use num_traits::cast::ToPrimitive;
 use sea_orm::prelude::Decimal;
 use sea_orm::sea_query::{Condition, Expr};
 use sea_orm::{
@@ -34,15 +36,17 @@ use uuid::Uuid;
 
 pub async fn create_batch(
     State(db): State<DatabaseConnection>,
+    Extension(sub): Extension<String>,
     Json(payload): Json<CreateBatch>,
 ) -> Result<Json<batches::Model>, StatusCode> {
+    let actor_id = sub.parse::<i32>().map_err(|_| StatusCode::UNAUTHORIZED)?;
     // Use transaction for data consistency
     let txn = db
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    match create_batch_with_transaction(&txn, payload).await {
+    match create_batch_with_transaction(&txn, actor_id, payload).await {
         Ok(batch) => {
             txn.commit()
                 .await
@@ -59,38 +63,40 @@ pub async fn create_batch(
 
 async fn create_batch_with_transaction(
     txn: &DatabaseTransaction,
+    actor_id: i32,
     payload: CreateBatch,
 ) -> Result<batches::Model, String> {
+    if payload.initial_bird_count <= 0 {
+        return Err("Initial bird count must be greater than zero".to_string());
+    }
+    let chick_item_code = payload
+        .chick_item_code
+        .first()
+        .cloned()
+        .ok_or_else(|| "At least one chick item code is required".to_string())?;
+
     // 1. Validate chick item exists and is actually a chick
-    let item = items::Entity::find_by_id(&payload.chick_item_code[0])
+    let item = items::Entity::find_by_id(&chick_item_code)
         .one(txn)
         .await
-        .map_err(|e| format!("Failed to fetch item {}: {}", payload.chick_item_code[0], e))?
-        .ok_or_else(|| format!("Item {} not found", payload.chick_item_code[0]))?;
+        .map_err(|e| format!("Failed to fetch item {}: {}", chick_item_code, e))?
+        .ok_or_else(|| format!("Item {} not found", chick_item_code))?;
 
     if item.item_category != ItemCategory::Chicks {
-        return Err(format!(
-            "Item {} is not a chick item",
-            payload.chick_item_code[0]
-        ));
+        return Err(format!("Item {} is not a chick item", chick_item_code));
     }
 
-    // 2. Check total inventory availability
-    let inventory = inventory::Entity::find_by_id(&payload.chick_item_code[0])
-        .one(txn)
+    // 2. Lock inventory and check whole-bird availability. Locking the shared
+    // inventory row serialises chick allocations for different batches.
+    let inventory = lock_inventory_row(txn, &chick_item_code)
         .await
-        .map_err(|e| {
-            format!(
-                "Failed to fetch inventory for {}: {}",
-                payload.chick_item_code[0], e
-            )
-        })?
-        .ok_or_else(|| format!("No inventory found for item {}", payload.chick_item_code[0]))?;
-
-    if inventory.current_qty.to_i32().unwrap_or(0) < payload.initial_bird_count {
+        .map_err(|e| e.to_string())?;
+    let available_chicks = whole_nonnegative_i32(inventory.current_qty, "Chick inventory quantity")
+        .map_err(|e| e.to_string())?;
+    if available_chicks < payload.initial_bird_count {
         return Err(format!(
             "Insufficient stock for {}. Required: {}, Available: {}",
-            payload.chick_item_code[0], payload.initial_bird_count, inventory.current_qty
+            chick_item_code, payload.initial_bird_count, inventory.current_qty
         ));
     }
 
@@ -102,7 +108,10 @@ async fn create_batch_with_transaction(
         start_date: Set(payload.start_date),
         end_date: Set(payload.end_date),
         initial_bird_count: Set(payload.initial_bird_count),
-        current_bird_count: Set(payload.initial_bird_count),
+        current_bird_count: Set(0),
+        bird_ledger_opening_count: Set(Some(payload.initial_bird_count)),
+        bird_ledger_reconciled_at: Set(Some(Utc::now().into())),
+        bird_ledger_reconciled_by: Set(Some(actor_id)),
         ..Default::default()
     };
 
@@ -111,12 +120,35 @@ async fn create_batch_with_transaction(
         .await
         .map_err(|e| format!("Failed to create batch: {}", e))?;
 
+    // Record the opening placement as the first signed movement. The batch row
+    // starts at 0 in this transaction and the shared path raises it to the
+    // initial count atomically.
+    apply_bird_movement(
+        txn,
+        BirdMovementInput {
+            batch_id: batch_model.batch_id,
+            kind: BirdMovementKind::Initial,
+            delta: payload.initial_bird_count,
+            movement_date: payload.start_date,
+            actor_id: Some(actor_id),
+            source_table: "batches",
+            source_id: batch_model.batch_id,
+            reverses_movement_id: None,
+            notes: format!(
+                "Opening placement of {} chicks for batch {}",
+                payload.initial_bird_count, batch_model.batch_id
+            ),
+        },
+    )
+    .await
+    .map_err(|e: BirdLedgerError| e.to_string())?;
+
     let requirement = batch_requirements::ActiveModel {
         requirement_id: Default::default(),
         batch_id: Set(batch_model.batch_id),
         line_id: Set(payload.line_id),
         supervisor_id: Set(payload.supervisor_id),
-        item_code: Set(payload.chick_item_code[0].clone()),
+        item_code: Set(chick_item_code.clone()),
         quantity: Set(Decimal::from(payload.initial_bird_count)),
         status: Set(RequirementStatus::Accept),
         request_date: Set(Utc::now().date_naive()),
@@ -134,7 +166,7 @@ async fn create_batch_with_transaction(
         allocated_qty: Set(payload.initial_bird_count.into()),
         allocation_date: Set(Utc::now().date_naive()),
         allocated_value: Set(Decimal::ZERO), // Will be updated after FIFO allocation
-        allocated_by: Set(payload.created_by),
+        allocated_by: Set(actor_id),
     };
 
     let allocation_model = allocation
@@ -156,7 +188,7 @@ async fn create_batch_with_transaction(
     // 6. Insert inventory movement (OUT)
     let movement = inventory_movements::ActiveModel {
         movement_id: Default::default(),
-        item_code: Set(payload.chick_item_code[0].clone()),
+        item_code: Set(chick_item_code.clone()),
         movement_type: Set(MovementType::Allocation),
         qty_change: Set(Decimal::from(payload.initial_bird_count) * Decimal::from(-1)),
         reference_id: Set(Some(batch_model.batch_id)),
@@ -172,23 +204,43 @@ async fn create_batch_with_transaction(
     let mut qty_to_allocate = payload.initial_bird_count;
     let mut total_value = Decimal::ZERO;
 
-    // Fetch lots in FIFO order (oldest first)
-    let receipts = stock_receipts::Entity::find()
-        .filter(stock_receipts::Column::ItemCode.eq(&payload.chick_item_code[0]))
+    // Lock candidate lots deterministically by lot_id, then process FIFO.
+    let mut receipt_rows = stock_receipts::Entity::find()
+        .filter(stock_receipts::Column::ItemCode.eq(&chick_item_code))
         .filter(stock_receipts::Column::RemainingQty.gt(Decimal::ZERO))
-        .order_by_asc(stock_receipts::Column::ReceivedDate)
         .order_by_asc(stock_receipts::Column::LotId)
         .all(txn)
         .await
         .map_err(|e| format!("Failed to fetch stock receipts: {}", e))?;
+    let mut locked_receipts = Vec::with_capacity(receipt_rows.len());
+    for row in receipt_rows.drain(..) {
+        locked_receipts.push(
+            lock_stock_receipt_row(txn, row.lot_id)
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+    }
+    locked_receipts.sort_by(|a, b| (a.received_date, a.lot_id).cmp(&(b.received_date, b.lot_id)));
 
-    for receipt in receipts {
+    for receipt in locked_receipts {
         if qty_to_allocate <= 0 {
             break;
         }
+        if receipt.item_code != chick_item_code {
+            return Err(format!(
+                "Lot {} item {} does not match chick item {}",
+                receipt.lot_id, receipt.item_code, chick_item_code
+            ));
+        }
+        let remaining_whole =
+            whole_nonnegative_i32(receipt.remaining_qty, "Chick lot remaining quantity")
+                .map_err(|e| e.to_string())?;
+        let take_i32 = std::cmp::min(remaining_whole, qty_to_allocate);
+        let take_dec = Decimal::from(take_i32);
+        whole_positive_i32(take_dec, "FIFO chick allocation quantity")
+            .map_err(|e| e.to_string())?;
 
-        let take: Decimal = std::cmp::min(receipt.remaining_qty, Decimal::from(qty_to_allocate));
-        let line_value = relieve_lot(txn, &receipt, take).await?;
+        let line_value = relieve_lot(txn, &receipt, take_dec).await?;
 
         // Insert allocation line
         let line = batch_allocation_lines::ActiveModel {
@@ -196,7 +248,7 @@ async fn create_batch_with_transaction(
             allocation_id: Set(allocation_model.allocation_id),
             batch_id: Set(Some(batch_model.batch_id)),
             lot_id: Set(receipt.lot_id),
-            qty: Set(take),
+            qty: Set(take_dec),
             unit_cost: Set(receipt.unit_cost),
             line_value: Set(line_value),
         };
@@ -204,16 +256,16 @@ async fn create_batch_with_transaction(
             .await
             .map_err(|e| format!("Failed to insert allocation line: {}", e))?;
 
-        // Update lot remaining qty
+        // Update lot remaining qty from the locked row.
         let mut receipt_active: stock_receipts::ActiveModel = receipt.into();
-        receipt_active.remaining_qty = Set(receipt_active.remaining_qty.take().unwrap() - take);
+        receipt_active.remaining_qty = Set(receipt_active.remaining_qty.take().unwrap() - take_dec);
         receipt_active
             .update(txn)
             .await
             .map_err(|e| format!("Failed to update stock receipt: {}", e))?;
 
         total_value += line_value;
-        qty_to_allocate -= take.to_i32().unwrap_or(0);
+        qty_to_allocate -= take_i32;
     }
 
     // Update allocation with total monetary worth
@@ -228,7 +280,7 @@ async fn create_batch_with_transaction(
     if qty_to_allocate > 0 {
         return Err(format!(
             "Partial allocation: shortage of {} units for item {}",
-            qty_to_allocate, payload.chick_item_code[0]
+            qty_to_allocate, chick_item_code
         ));
     }
 
@@ -250,10 +302,10 @@ async fn create_batch_with_transaction(
         reference_id: Set(Some(batch_model.batch_id)),
         narration: Set(Some(format!(
             "Chick allocation for batch {} - Item: {}",
-            batch_model.batch_id, payload.chick_item_code[0]
+            batch_model.batch_id, chick_item_code
         ))),
         txn_group_id: Set(txn_group_id),
-        created_by: Set(Some(payload.created_by)),
+        created_by: Set(Some(actor_id)),
         created_at: Set(Utc::now().into()),
     };
 
@@ -273,10 +325,10 @@ async fn create_batch_with_transaction(
         reference_id: Set(Some(batch_model.batch_id)),
         narration: Set(Some(format!(
             "Chick expense for batch {} - Item: {}",
-            batch_model.batch_id, payload.chick_item_code[0]
+            batch_model.batch_id, chick_item_code
         ))),
         txn_group_id: Set(txn_group_id),
-        created_by: Set(Some(payload.created_by)),
+        created_by: Set(Some(actor_id)),
         created_at: Set(Utc::now().into()),
     };
 
@@ -286,46 +338,22 @@ async fn create_batch_with_transaction(
         .map_err(|e| format!("Failed to insert debit entry: {}", e))?;
 
     // 9. Update ledger account balances
-    // Update asset account (decrease balance)
-    if let Some(asset_account) = ledger_accounts::Entity::find_by_id(asset_account_id)
+    crate::handlers::purchases::update_account_balances(
+        txn,
+        vec![
+            (asset_account_id, total_value, false),
+            (expense_account_id, total_value, true),
+        ],
+    )
+    .await
+    .map_err(|_| "Failed to update inventory and expense balances".to_string())?;
+
+    // Return the batch row with the authoritative post-movement bird counts.
+    let batch_model = batches::Entity::find_by_id(batch_model.batch_id)
         .one(txn)
         .await
-        .map_err(|e| format!("Failed to fetch asset account {}: {}", asset_account_id, e))?
-    {
-        let mut asset_active: ledger_accounts::ActiveModel = asset_account.into();
-        let current_balance = asset_active.current_balance.take().unwrap_or_default();
-        asset_active.current_balance = Set(current_balance - total_value);
-
-        asset_active.update(txn).await.map_err(|e| {
-            format!(
-                "Failed to update asset account {} balance: {}",
-                asset_account_id, e
-            )
-        })?;
-    }
-
-    // Update expense account (increase balance)
-    if let Some(expense_account) = ledger_accounts::Entity::find_by_id(expense_account_id)
-        .one(txn)
-        .await
-        .map_err(|e| {
-            format!(
-                "Failed to fetch expense account {}: {}",
-                expense_account_id, e
-            )
-        })?
-    {
-        let mut expense_active: ledger_accounts::ActiveModel = expense_account.into();
-        let current_balance = expense_active.current_balance.take().unwrap_or_default();
-        expense_active.current_balance = Set(current_balance + total_value);
-
-        expense_active.update(txn).await.map_err(|e| {
-            format!(
-                "Failed to update expense account {} balance: {}",
-                expense_account_id, e
-            )
-        })?;
-    }
+        .map_err(|e| format!("Failed to reload batch: {}", e))?
+        .ok_or_else(|| format!("Batch {} not found after creation", batch_model.batch_id))?;
 
     Ok(batch_model)
 }
@@ -373,6 +401,9 @@ pub async fn create_farm_batch_handler(
         current_bird_count: Set(0),
         status: Set(Some(BatchStatus::Open)),
         farm_id: Set(Some(farm_id)),
+        bird_ledger_opening_count: Set(Some(0)),
+        bird_ledger_reconciled_at: Set(Some(Utc::now().into())),
+        bird_ledger_reconciled_by: Set(Some(supervisor_id)),
         ..Default::default()
     };
 
@@ -574,7 +605,9 @@ pub async fn close_batch_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handlers::test_support::{insert_batch, insert_order, insert_reference_rows, test_db};
+    use crate::handlers::test_support::{
+        insert_batch, insert_order, insert_reference_rows, test_db,
+    };
     use entity::sea_orm_active_enums::OrderStatus;
     use entity::{audit_log, orders};
     use sea_orm::{ConnectionTrait, DbBackend, Statement};
@@ -680,7 +713,13 @@ mod tests {
         assert_eq!(activated.0.status, Some(BatchStatus::Live));
         assert_eq!(activated.0.avg_body_weight, Some(Decimal::from(3)));
 
-        insert_batch(&db, 2, BatchStatus::Closed, Some(crate::handlers::test_support::ts())).await;
+        insert_batch(
+            &db,
+            2,
+            BatchStatus::Closed,
+            Some(crate::handlers::test_support::ts()),
+        )
+        .await;
         let stale = activate_batch_handler(
             State(db.clone()),
             Path(2),

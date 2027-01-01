@@ -23,6 +23,9 @@ pub struct Model {
     pub activated_at: Option<DateTimeWithTimeZone>,
     pub closed_at: Option<DateTimeWithTimeZone>,
     pub farm_id: Option<i32>,
+    pub bird_ledger_opening_count: Option<i32>,
+    pub bird_ledger_reconciled_at: Option<DateTimeWithTimeZone>,
+    pub bird_ledger_reconciled_by: Option<i32>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

@@ -6,6 +6,7 @@ pub mod batch_requirements;
 pub mod batch_sales;
 #[cfg(test)]
 mod batch_sales_void_tests;
+pub mod bird_ledger;
 pub mod batches;
 pub mod bird_count_history;
 pub mod farms;
@@ -32,6 +33,8 @@ pub mod visibility;
 
 pub mod payment_idempotency;
 
+#[cfg(test)]
+mod bird_ledger_tests;
 #[cfg(test)]
 mod credit_flow_tests;
 

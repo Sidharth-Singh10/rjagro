@@ -75,7 +75,25 @@ CREATE TABLE batches (
     avg_body_weight REAL,
     activated_at TEXT,
     closed_at TEXT,
-    farm_id INTEGER
+    farm_id INTEGER,
+    bird_ledger_opening_count INTEGER,
+    bird_ledger_reconciled_at TEXT,
+    bird_ledger_reconciled_by INTEGER
+);
+CREATE TABLE batch_bird_movements (
+    movement_id INTEGER PRIMARY KEY,
+    batch_id INTEGER NOT NULL,
+    movement_type TEXT NOT NULL,
+    qty_change INTEGER NOT NULL,
+    balance_after INTEGER NOT NULL,
+    movement_date TEXT NOT NULL,
+    actor_id INTEGER,
+    source_table TEXT NOT NULL,
+    source_id INTEGER NOT NULL,
+    reverses_movement_id INTEGER,
+    notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (source_table, source_id, movement_type)
 );
 CREATE TABLE timeslots (
     timeslot_id INTEGER PRIMARY KEY,
@@ -235,8 +253,8 @@ async fn seed_base(db: &DatabaseConnection) {
             (10, 'Legacy Trader', '9999999999', 'Addr', '123', 'Bank', 'IFSC', '2027-01-01T00:00:00+00:00');
         INSERT INTO app_traders (id, email, name, phone, credit_limit, credit_terms_days, created_at, password_hash, linked_trader_id) VALUES
             (1, 'trader1@test.local', 'App Trader', '8888888888', 50000.00, 7, '2027-01-01T00:00:00+00:00', 'hash', 10);
-        INSERT INTO batches (batch_id, line_id, supervisor_id, farmer_id, start_date, end_date, initial_bird_count, current_bird_count, status, created_at, avg_body_weight, activated_at, closed_at, farm_id) VALUES
-            (20, 1, 5, 1, '2027-01-01', '2027-01-07', 100, 100, 'live', '2027-01-01T00:00:00+00:00', 2.0, NULL, NULL, NULL);
+        INSERT INTO batches (batch_id, line_id, supervisor_id, farmer_id, start_date, end_date, initial_bird_count, current_bird_count, status, created_at, avg_body_weight, activated_at, closed_at, farm_id, bird_ledger_opening_count, bird_ledger_reconciled_at, bird_ledger_reconciled_by) VALUES
+            (20, 1, 5, 1, '2027-01-01', '2027-01-07', 100, 100, 'live', '2027-01-01T00:00:00+00:00', 2.0, NULL, NULL, NULL, 100, '2027-01-01T00:00:00+00:00', 42);
         INSERT INTO timeslots (timeslot_id, batch_id, slot_start, slot_end, created_at) VALUES
             (30, 20, '09:00:00', '10:00:00', '2027-01-01T00:00:00+00:00');
         INSERT INTO orders (order_id, inquiry_number, trader_id, batch_id, timeslot_id, requested_weight, status, actual_weight, actual_birds, entry_rate, total_amount, rejection_reason, created_at, weight_entered_at, confirmed_at, cancelled_at, rejected_at, expired_at) VALUES

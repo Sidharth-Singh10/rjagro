@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Bird, Archive, Store } from 'lucide-react';
 import { fetchBatchClosures, fetchBatches } from '@/app/api/batches';
 import { fetchBatchSales } from '@/app/api/batch_sales';
+import { fetchBirdCountHistory } from '@/app/api/bird_count_history';
 import BatchesTable from '../tables/batches';
 import BatchClosureSummaryTable from '../tables/batch_closure_summary/batch_closure';
 import LiveSellingModule from './live_selling_module';
@@ -30,6 +31,12 @@ const BatchesModule = () => {
     const { data: batchSales = [], isLoading: isSalesLoading } = useQuery({
         queryKey: ["batch_sales"],
         queryFn: fetchBatchSales,
+        staleTime: 5 * 60 * 1000,
+    });
+
+    const { data: birdCountHistory = [], isLoading: isHistoryLoading } = useQuery({
+        queryKey: ["bird_count_history"],
+        queryFn: fetchBirdCountHistory,
         staleTime: 5 * 60 * 1000,
     });
 
@@ -68,7 +75,8 @@ const BatchesModule = () => {
                 {subTab === 'Active' && (
                     <BatchesTable
                         batches={batches}
-                        loading={loading || isBatchesLoading}
+                        birdCountHistory={birdCountHistory}
+                        loading={loading || isBatchesLoading || isHistoryLoading}
                     />
                 )}
 

@@ -146,7 +146,12 @@ export default function BatchDetailsPage() {
         </div>
     );
 
-    const mortalityRate = ((batch.initial_bird_count - batch.current_bird_count) / batch.initial_bird_count * 100).toFixed(2);
+    // Mortality is explicitly recorded deaths only; stock also moves through
+    // sales, returns, additions and legacy opening reconciliation.
+    const recordedDeaths = birdCountHistory.reduce((sum, r) => sum + (Number(r.deaths) || 0), 0);
+    const mortalityRate = batch.initial_bird_count > 0
+        ? ((recordedDeaths / batch.initial_bird_count) * 100).toFixed(2)
+        : '0.00';
 
     return (
         <div className="min-h-dvh bg-gray-50 p-3 sm:p-6">

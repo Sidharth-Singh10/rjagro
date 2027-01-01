@@ -251,8 +251,8 @@ async fn create_fixture(
         db,
         "INSERT INTO batches \
          (line_id, supervisor_id, farmer_id, start_date, end_date, initial_bird_count, \
-          current_bird_count, status, farm_id) \
-         VALUES ($1, $2, $3, CURRENT_DATE, CURRENT_DATE, 0, 0, $4::batch_status, $5) \
+          current_bird_count, status, farm_id, bird_ledger_opening_count, bird_ledger_reconciled_at, bird_ledger_reconciled_by) \
+         VALUES ($1, $2, $3, CURRENT_DATE, CURRENT_DATE, 100, 100, $4::batch_status, $5, 100, now(), $2) \
          RETURNING batch_id AS id",
         vec![
             line_id.into(),
@@ -494,6 +494,73 @@ fn weight_payload(weight: &str, birds: i32) -> WeightPayload {
         actual_weight: dec(weight),
         actual_birds: birds,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_sale_and_supervisor_close_cannot_oversell_without_summary() {
+    let Some(db) = connect_test_db().await else {
+        return;
+    };
+    let _guard = TEST_LOCK.lock().await;
+    let f = create_fixture(&db, "live", Some(OrderStatus::WeightEntered), false).await;
+    let order_id = f.order_id.unwrap();
+    let before = account_balance(&db, 110).await;
+    let (a, b) = (db.clone(), db.clone());
+    let (direct, close) = run_blocked(
+        &db,
+        f.batch_id,
+        async move {
+            create_batch_sale(
+                State(a),
+                Extension(f.supervisor_id.to_string()),
+                Json(CreateBatchSale {
+                    item_code: "DC101".into(),
+                    batch_id: f.batch_id,
+                    trader_id: f.legacy_trader_id,
+                    avg_weight: dec("110"),
+                    rate: dec("10"),
+                    quantity: dec("60.00"),
+                    payment_type: PaymentType::Receivable,
+                    created_by: f.supervisor_id,
+                    app_trader_id: Some(f.app_trader_id),
+                    sale_date: Utc::now().date_naive(),
+                }),
+            )
+            .await
+        },
+        async move {
+            close_order_handler(
+                State(b),
+                Path(order_id),
+                Extension(f.supervisor_id.to_string()),
+                Json(close_payload("110", 60, "10")),
+            )
+            .await
+        },
+    )
+    .await;
+    assert_ne!(direct.is_ok(), close.is_ok());
+    assert_eq!(direct.err().or(close.err()), Some(StatusCode::CONFLICT));
+    assert_eq!(account_balance(&db, 110).await - before, dec("1100"));
+    assert_eq!(
+        query_i32(
+            &db,
+            "SELECT current_bird_count AS id FROM batches WHERE batch_id=$1",
+            vec![f.batch_id.into()]
+        )
+        .await,
+        40
+    );
+    assert_eq!(query_i32(&db, "SELECT count(*)::integer AS id FROM batch_bird_movements WHERE batch_id=$1 AND movement_type='sale'", vec![f.batch_id.into()]).await, 1);
+    assert_eq!(
+        query_i32(
+            &db,
+            "SELECT count(*)::integer AS id FROM batch_sales WHERE batch_id=$1",
+            vec![f.batch_id.into()]
+        )
+        .await,
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1404,6 +1471,7 @@ async fn order_link_is_only_set_on_supervisor_close_and_is_unique() {
 
     let direct_one = create_batch_sale(
         State(db.clone()),
+        Extension(fixture.supervisor_id.to_string()),
         Json(CreateBatchSale {
             item_code: "DC101".to_string(),
             batch_id: fixture.batch_id,
@@ -1423,6 +1491,7 @@ async fn order_link_is_only_set_on_supervisor_close_and_is_unique() {
 
     let direct_two = create_batch_sale(
         State(db.clone()),
+        Extension(fixture.supervisor_id.to_string()),
         Json(CreateBatchSale {
             item_code: "DC101".to_string(),
             batch_id: fixture.batch_id,

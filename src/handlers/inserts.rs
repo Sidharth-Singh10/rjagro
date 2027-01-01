@@ -1,14 +1,18 @@
 use crate::handlers::batch_sales::compute_total_expenses;
 use crate::handlers::order_transitions::expire_pending_orders_for_batch;
 use crate::models::*;
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{
+    extract::{Extension, State},
+    http::StatusCode,
+    Json,
+};
 use chrono::Utc;
 use entity::sea_orm_active_enums::{BatchStatus, LedgerAccountType};
 use entity::{sea_orm_active_enums::RequirementStatus, *};
 use sea_orm::prelude::Decimal;
 use sea_orm::EntityTrait;
 use sea_orm::TransactionTrait;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, QuerySelect, Set};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
 use tracing::error;
 use uuid::Uuid;
 
@@ -76,13 +80,30 @@ pub async fn create_batch_requirement(
 /// Batch Allocations
 pub async fn create_batch_allocation(
     State(db): State<DatabaseConnection>,
+    Extension(sub): Extension<String>,
     Json(payload): Json<CreateBatchAllocation>,
 ) -> Result<Json<batch_allocations::Model>, StatusCode> {
+    let actor_id = sub.parse::<i32>().map_err(|_| StatusCode::UNAUTHORIZED)?;
+    // A bare allocation cannot account for the source lots or live birds.
+    // Chick placements must go through the transactional approval handler.
+    let requirement = batch_requirements::Entity::find_by_id(payload.requirement_id)
+        .one(&db)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let item = items::Entity::find_by_id(requirement.item_code)
+        .one(&db)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if item.item_category == entity::sea_orm_active_enums::ItemCategory::Chicks {
+        return Err(StatusCode::CONFLICT);
+    }
     let new_alloc = batch_allocations::ActiveModel {
         requirement_id: Set(Some(payload.requirement_id)),
         allocated_qty: Set(payload.allocated_qty),
         allocation_date: Set(payload.allocation_date),
-        allocated_by: Set(payload.allocated_by),
+        allocated_by: Set(actor_id),
         ..Default::default()
     };
 
@@ -159,66 +180,13 @@ pub async fn create_supplier(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-/// Bird Count History
-pub async fn create_bird_count_history(
-    State(db): State<DatabaseConnection>,
-    Json(payload): Json<CreateBirdCountHistory>,
-) -> Result<Json<bird_count_history::Model>, StatusCode> {
-    let txn = db
-        .begin()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    // Insert into bird_count_history
-    let new_record = bird_count_history::ActiveModel {
-        batch_id: Set(payload.batch_id),
-        record_date: Set(payload.record_date),
-        deaths: Set(payload.deaths),
-        additions: Set(payload.additions),
-        notes: Set(payload.notes.unwrap_or_else(|| {
-            if payload.additions > 0 {
-                format!(
-                    "{} birds added on {}",
-                    payload.additions, payload.record_date
-                )
-            } else if payload.deaths > 0 {
-                format!("{} birds died on {}", payload.deaths, payload.record_date)
-            } else {
-                format!("No change on {}", payload.record_date)
-            }
-        })),
-        ..Default::default()
-    };
-
-    let record = new_record
-        .insert(&txn)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let batch = batches::Entity::find_by_id(payload.batch_id)
-        .one(&txn)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-
-    let new_count = batch.current_bird_count + payload.additions - payload.deaths;
-
-    let mut batch_model: batches::ActiveModel = batch.into();
-    batch_model.current_bird_count = Set(new_count);
-
-    batch_model
-        .update(&txn)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    txn.commit()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    Ok(Json(record))
-}
-
-/// Bird Sell History
+/// Legacy bird sale log only.
+///
+/// This table predates `batch_sales` and never touched batch bird stock. It is
+/// intentionally NOT a physical stock writer: recording a sale here must not
+/// deduct `batches.current_bird_count`, otherwise a sale mirrored in
+/// `batch_sales` would be deducted twice. Physical bird deductions belong
+/// exclusively to the shared batch bird ledger (`batch_sales` -> movement).
 pub async fn create_bird_sell_history(
     State(db): State<DatabaseConnection>,
     Json(payload): Json<CreateBirdSellHistory>,
@@ -388,14 +356,14 @@ pub async fn create_batch_closure_summary(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    // Lock the batch before touching orders, matching the dedicated closure
-    // path's batch -> orders lock order.
-    let batch = batches::Entity::find_by_id(payload.batch_id)
-        .lock_exclusive()
-        .one(&txn)
+    // Lock the batch and take the authoritative live bird stock from the
+    // shared ledger balance. A stale closure payload can no longer overwrite
+    // the available bird count.
+    let batch = crate::handlers::bird_ledger::lock_reconciled_batch(&txn, payload.batch_id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let live_initial_count = batch.initial_bird_count;
+    let live_available_count = batch.current_bird_count;
 
     let total_expenses = compute_total_expenses(&txn, payload.batch_id)
         .await
@@ -441,8 +409,8 @@ pub async fn create_batch_closure_summary(
         let mut am: batch_closure_summary::ActiveModel = existing.into();
         am.start_date = Set(payload.start_date);
         am.end_date = Set(payload.end_date);
-        am.initial_chicken_count = Set(payload.initial_chicken_count);
-        am.available_chicken_count = Set(payload.available_chicken_count);
+        am.initial_chicken_count = Set(live_initial_count);
+        am.available_chicken_count = Set(live_available_count);
         am.revenue = Set(revenue);
         am.gross_profit = Set(gross_profit);
         am.update(&txn)
@@ -453,8 +421,8 @@ pub async fn create_batch_closure_summary(
             batch_id: Set(payload.batch_id),
             start_date: Set(payload.start_date),
             end_date: Set(payload.end_date),
-            initial_chicken_count: Set(payload.initial_chicken_count),
-            available_chicken_count: Set(payload.available_chicken_count),
+            initial_chicken_count: Set(live_initial_count),
+            available_chicken_count: Set(live_available_count),
             revenue: Set(revenue),
             gross_profit: Set(gross_profit),
             ..Default::default()
@@ -613,7 +581,8 @@ mod closure_summary_tests {
             .await
             .expect("summary closure should succeed");
         assert_eq!(response.0.batch_id, 7);
-        assert_eq!(response.0.available_chicken_count, 90);
+        // The request says 90, but the reconciled batch still holds 100 birds.
+        assert_eq!(response.0.available_chicken_count, 100);
         assert_eq!(response.0.revenue, Decimal::from(500));
 
         let summaries = batch_closure_summary::Entity::find()
@@ -622,7 +591,7 @@ mod closure_summary_tests {
             .await
             .unwrap();
         assert_eq!(summaries.len(), 1, "existing summary must be updated, not duplicated");
-        assert_eq!(summaries[0].available_chicken_count, 90);
+        assert_eq!(summaries[0].available_chicken_count, 100);
         assert_eq!(summaries[0].revenue, Decimal::from(500));
 
         let batch_after = batches::Entity::find_by_id(7)
@@ -631,6 +600,7 @@ mod closure_summary_tests {
             .unwrap()
             .unwrap();
         assert_eq!(batch_after.status, Some(BatchStatus::Closed));
+        assert_eq!(batch_after.current_bird_count, summaries[0].available_chicken_count);
         assert!(batch_after.closed_at.is_some());
         assert_eq!(batch_after.end_date, date());
 
