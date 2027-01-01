@@ -11,6 +11,7 @@ mod handlers;
 mod models;
 mod pdf;
 mod routes;
+mod supervisor_updates;
 use crate::auth::login::login_handler;
 use crate::auth::trader_login::{trader_login_handler, trader_register_handler};
 use crate::handlers::visibility::get_visibility_handler;
@@ -137,6 +138,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/visibility", get(get_visibility_handler))
         // .route("/generate", post(generate))
         .layer(axum::middleware::from_fn(auth_middleware))
+        // CI uses an independent upload credential, never a supervisor session.
+        .merge(supervisor_updates::publish_routes())
         .route("/login", post(login_handler))
         .route("/trader/login", post(trader_login_handler))
         .route("/trader/register", post(trader_register_handler))
