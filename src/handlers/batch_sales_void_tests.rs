@@ -668,8 +668,9 @@ async fn void_direct_app_sale_reverses_debit_and_keeps_payment_credit() {
             item_code: "DC101".to_string(),
             batch_id: 1,
             trader_id: 0,
-            avg_weight: Decimal::from(10),
-            rate: Decimal::from(50),
+            // 10.01 × 49.95 = 499.9995: both sale and journal must store 500.00.
+            avg_weight: Decimal::new(1001, 2),
+            rate: Decimal::new(4995, 2),
             quantity: Decimal::from(4),
             payment_type: PaymentType::Receivable,
             created_by: 1,

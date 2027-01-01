@@ -77,7 +77,16 @@ pub async fn create_batch_sale(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
-    let computed_value = payload.avg_weight * payload.rate;
+    // Sale values have unrestricted scale, while journal and debit rows store paise.
+    // Round once so a later exact reversal always matches the posted amount.
+    let computed_value = payload.avg_weight.checked_mul(payload.rate)
+        .map(crate::consts::round_money)
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    if payload.avg_weight <= Decimal::ZERO || payload.rate <= Decimal::ZERO
+        || computed_value <= Decimal::ZERO || whole_positive_i32(payload.quantity).is_err()
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
 
     // When the sale is made to an app trader (mobile-app user), resolve the
     // legacy trader via linked_trader_id (batch_sales.trader_id FKs to

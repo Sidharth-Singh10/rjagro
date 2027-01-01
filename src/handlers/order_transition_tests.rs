@@ -308,6 +308,7 @@ async fn add_order(db: &DatabaseConnection, fixture: &Fixture, status: OrderStat
         OrderStatus::CancelledByTrader => "CANCELLED_BY_TRADER",
         OrderStatus::RejectedBySupervisor => "REJECTED_BY_SUPERVISOR",
         OrderStatus::Expired => "EXPIRED",
+        OrderStatus::Reversed => "REVERSED",
     };
     let extras = if status == OrderStatus::WeightEntered {
         "5.00, 2, now()"

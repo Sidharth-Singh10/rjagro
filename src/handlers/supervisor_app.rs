@@ -330,6 +330,9 @@ async fn close_order_in_txn(
     // Money is stored with 2-decimal precision in orders, receipts, journals and
     // account balances; round once and reuse the same amount everywhere.
     let total_amount = round_money(payload.actual_weight * payload.entry_rate);
+    if total_amount <= Decimal::ZERO {
+        return Err(StatusCode::BAD_REQUEST);
+    }
 
     let changes = orders::ActiveModel {
         actual_weight: Set(Some(payload.actual_weight)),
