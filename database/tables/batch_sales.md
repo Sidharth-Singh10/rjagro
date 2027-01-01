@@ -19,9 +19,11 @@ PostgreSQL · schema `public`
 
 ## Owner
 
-Backend: `src/handlers/batch_sales.rs` (`create_batch_sale`, `delete_batch_sale`,
+Backend: `src/handlers/batch_sales.rs` (`create_batch_sale`, `void_batch_sale`,
 ledger posting) and `src/handlers/supervisor_app.rs` (rows appended when a live
-order is closed).
+order is closed). Sales are never physically deleted: voids append
+`batch_sale_voids` + inverse journal/reversal rows and are excluded from active
+totals. See `database/history/2027-01-01-batch-sale-voids.md`.
 
 ## Consumers
 
@@ -85,11 +87,27 @@ row → paired `ledger_entries` (debit receivables, credit bird-sales) → batch
 closure revenue. Trader payments later reduce the outstanding balance through
 `trader_payments`.
 
+Supervisor order closure sets the nullable `order_id` link to the closed order
+(`batch_sales_order_id_additions.sql`, backfilled nowhere). Direct sales and
+historic sales keep `order_id = NULL`; a partial unique index allows any number
+of NULLs but only one sale per non-null order id.
+
 ## Important Invariants
 
 - `value = avg_weight × rate`.
-- `sale_date` defaults to `2026-01-01`; use `created_at` for real timing.
-- Closure revenue equals the sum of sales per batch (INV-3).
+- `sale_date` defaults to `CURRENT_DATE`; use `created_at` for real timing.
+- Closure revenue equals the sum of active (non-voided) sales per batch (INV-3).
+- One audited void per sale (`batch_sale_voids.sale_id` unique); originals and
+  payments are preserved (INV-8). `order_id` (issue 04) links order-generated
+  sales; direct app debits link via `trader_ledger_entries.batch_sale_id`.
+- `sale_origin` is `'DIRECT'` for new web-form sales and `'ORDER'` for new
+  supervisor-closed sales. Historical rows stay NULL and fail closed on void
+  until reconciled; no historical backfill.
+- `order_id` is set only on supervisor order close, is unique when non-null,
+  and references `orders(order_id)`.
+- `order_id` was added after the 2026-09-18 schema snapshot; run
+  `./db-knowledge sync` after applying the migration to refresh the generated
+  schema block above.
 
 ## Common Queries
 

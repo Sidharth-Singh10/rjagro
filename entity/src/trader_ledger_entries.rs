@@ -11,6 +11,10 @@ pub struct Model {
     pub id: i32,
     pub trader_id: i32,
     pub order_id: Option<i32>,
+    /// Explicit link to the web batch sale that created a manual debit (or
+    /// its compensating reversal row). Null for order-derived entries and
+    /// legacy manual debits.
+    pub batch_sale_id: Option<i32>,
     #[sea_orm(column_name = "type")]
     pub entry_type: LedgerEntryType,
     #[sea_orm(column_type = "Decimal(Some((18, 2)))")]
@@ -40,6 +44,15 @@ pub enum Relation {
         on_delete = "NoAction"
     )]
     Orders,
+
+    #[sea_orm(
+        belongs_to = "super::batch_sales::Entity",
+        from = "Column::BatchSaleId",
+        to = "super::batch_sales::Column::Id",
+        on_update = "NoAction",
+        on_delete = "Restrict"
+    )]
+    BatchSales,
 }
 
 impl Related<super::app_traders::Entity> for Entity {
@@ -51,6 +64,12 @@ impl Related<super::app_traders::Entity> for Entity {
 impl Related<super::orders::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Orders.def()
+    }
+}
+
+impl Related<super::batch_sales::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::BatchSales.def()
     }
 }
 

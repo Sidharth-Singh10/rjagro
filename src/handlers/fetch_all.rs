@@ -191,6 +191,8 @@ pub async fn get_batches_handler(
                 activated_at: batch.activated_at,
                 closed_at: batch.closed_at,
                 farm,
+                bird_ledger_reconciled_at: batch.bird_ledger_reconciled_at,
+                bird_ledger_opening_count: batch.bird_ledger_opening_count,
             })
         })
         .collect();
@@ -372,6 +374,9 @@ pub async fn get_traders_handler(State(db): State<DatabaseConnection>) -> impl I
                     FROM batch_sales 
                     WHERE trader_id = t.trader_id 
                       AND payment_type = 'RECEIVABLE'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM batch_sale_voids v WHERE v.sale_id = batch_sales.id
+                      )
                 ), 0) 
                 - 
                 -- Sum of all payments received
@@ -604,6 +609,18 @@ pub async fn get_batch_sales_handler(
     let mut query = batch_sales::Entity::find();
     if let Some(batch_id) = params.batch_id {
         query = query.filter(batch_sales::Column::BatchId.eq(batch_id));
+    }
+    if !params.include_voided.unwrap_or(false) {
+        match crate::handlers::batch_sales::voided_sale_ids(&db).await {
+            Ok(voided) if !voided.is_empty() => {
+                query = query.filter(batch_sales::Column::Id.is_not_in(voided));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("Failed to fetch batch sale voids: {}", e);
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        }
     }
 
     match query.all(&db).await {

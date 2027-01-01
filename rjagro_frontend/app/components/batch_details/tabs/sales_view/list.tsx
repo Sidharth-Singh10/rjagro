@@ -1,12 +1,14 @@
 import { AppTrader, BatchSale, Trader } from "@/app/types/interfaces";
 import TableSkeletonRows from '@/app/components/ui/table_skeleton_rows';
-import { Inbox,  ChevronLeft, ChevronRight } from "lucide-react";
+import { Inbox, ChevronLeft, ChevronRight } from "lucide-react";
 
 interface BatchSalesListProps {
     batchSales: BatchSale[];
     traders: Trader[];
     appTraders: AppTrader[];
     loading: boolean;
+    isAdmin?: boolean;
+    onVoidSale?: (sale: BatchSale) => void;
 }
 
 const BatchSalesList: React.FC<BatchSalesListProps> = ({
@@ -14,6 +16,8 @@ const BatchSalesList: React.FC<BatchSalesListProps> = ({
     traders,
     appTraders,
     loading,
+    isAdmin = false,
+    onVoidSale,
 }) => {
     const traderName = (sale: BatchSale): string => {
         if (sale.app_trader_id) {
@@ -21,6 +25,7 @@ const BatchSalesList: React.FC<BatchSalesListProps> = ({
         }
         return traders.find((t) => t.trader_id === sale.trader_id)?.name || "Unknown Trader";
     };
+    const columnCount = isAdmin ? 9 : 8;
     return (
         <>
             <div className="overflow-x-auto">
@@ -35,16 +40,19 @@ const BatchSalesList: React.FC<BatchSalesListProps> = ({
                             <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Quantity</th>
                             <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Total Value</th>
                             <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Sale Date</th>
+                            {isAdmin && (
+                                <th className="px-4 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Actions</th>
+                            )}
                         </tr>
                     </thead>
                     <tbody className="bg-white divide-y divide-gray-200">
                         {loading ? (
-                            <TableSkeletonRows cols={8} />
+                            <TableSkeletonRows cols={columnCount} />
                         ) : batchSales.length === 0 ? (
                             <tr>
-                                <td colSpan={8} className="px-4 py-12 text-center">
+                                <td colSpan={columnCount} className="px-4 py-12 text-center">
                                     <Inbox className="w-8 h-8 text-gray-300 mx-auto mb-2" aria-hidden />
-                                    <p className="text-sm text-gray-500">No batch sales found</p>
+                                    <p className="text-sm text-gray-500">No active batch sales found</p>
                                 </td>
                             </tr>
                         ) : (
@@ -67,6 +75,16 @@ const BatchSalesList: React.FC<BatchSalesListProps> = ({
                                     <td className="px-4 py-4 whitespace-nowrap text-sm text-gray-900">
                                         {new Date(sale.created_at).toLocaleDateString()}
                                     </td>
+                                    {isAdmin && (
+                                        <td className="px-4 py-4 whitespace-nowrap text-sm">
+                                            <button
+                                                onClick={() => onVoidSale?.(sale)}
+                                                className="px-3 py-1.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-lg hover:bg-red-100"
+                                            >
+                                                Void Sale
+                                            </button>
+                                        </td>
+                                    )}
                                 </tr>
                             ))
                         )}
@@ -76,7 +94,7 @@ const BatchSalesList: React.FC<BatchSalesListProps> = ({
 
             {/* Pagination */}
             <div className="flex items-center justify-between px-4 py-3 border-t">
-                <div className="text-sm text-gray-500">Showing {batchSales.length} results</div>
+                <div className="text-sm text-gray-500">Showing {batchSales.length} active results</div>
                 <div className="flex items-center gap-2">
                     <button className="flex items-center gap-1 px-3 py-2 text-gray-500 border border-gray-300 rounded-lg hover:bg-gray-50 disabled:opacity-50">
                         <ChevronLeft size={16} /> Previous

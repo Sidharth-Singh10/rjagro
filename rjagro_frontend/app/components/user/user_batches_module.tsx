@@ -5,6 +5,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Inbox,  Bird, Archive, ChevronRight } from 'lucide-react';
 import { fetchBatchClosures, fetchBatches } from '@/app/api/batches';
 import { fetchBatchSales } from '@/app/api/batch_sales';
+import { fetchBirdCountHistory } from '@/app/api/bird_count_history';
 import { useBatchesSorting } from '@/app/hooks/custom_sorting';
 import SortableHeader from '../tables/sortable_headers/header';
 import Link from 'next/link';
@@ -32,11 +33,27 @@ const UserBatchesModule = () => {
         staleTime: 5 * 60 * 1000,
     });
 
+    const { data: birdCountHistory = [], isLoading: historyLoading } = useQuery({
+        queryKey: ["bird_count_history"],
+        queryFn: fetchBirdCountHistory,
+        staleTime: 5 * 60 * 1000,
+    });
+
     const { sortedData, requestSort, getSortIcon } = useBatchesSorting(batches);
 
-    const calculateMortality = (initial: number, current: number): number => {
-        if (initial === 0) return 0;
-        return ((initial - current) / initial) * 100;
+    const deathsByBatch = useMemo(() => {
+        const map = new Map<number, number>();
+        birdCountHistory.forEach(row => {
+            map.set(row.batch_id, (map.get(row.batch_id) ?? 0) + (Number(row.deaths) || 0));
+        });
+        return map;
+    }, [birdCountHistory]);
+
+    // Mortality uses explicitly recorded history deaths, not stock arithmetic.
+    const calculateMortality = (batch: (typeof batches)[number]): number => {
+        if (batch.initial_bird_count === 0) return 0;
+        const deaths = deathsByBatch.get(batch.batch_id) ?? 0;
+        return (deaths / batch.initial_bird_count) * 100;
     };
 
     const calculateDaysRunning = (startDate: string, endDate: string, status: string): number => {
@@ -45,7 +62,7 @@ const UserBatchesModule = () => {
         return Math.floor((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24)) + 1;
     };
 
-    const loading = batchesLoading || closuresLoading || salesLoading;
+    const loading = batchesLoading || closuresLoading || salesLoading || historyLoading;
 
     return (
         <div className="space-y-6">
@@ -175,14 +192,19 @@ const UserBatchesModule = () => {
                                                     {batch.current_bird_count}
                                                 </td>
                                                 <td className="px-2 sm:px-4 py-3 sm:py-4 whitespace-nowrap text-sm text-gray-900">
-                                                    <span className={`inline-flex px-2 py-1 text-xs font-semibold rounded-full ${calculateMortality(batch.initial_bird_count, batch.current_bird_count) > 10
-                                                        ? 'bg-red-100 text-red-800'
-                                                        : calculateMortality(batch.initial_bird_count, batch.current_bird_count) > 5
-                                                            ? 'bg-yellow-100 text-yellow-800'
-                                                            : 'bg-green-100 text-green-800'
-                                                        }`}>
-                                                        {calculateMortality(batch.initial_bird_count, batch.current_bird_count).toFixed(1)}%
-                                                    </span>
+                                                    {(() => {
+                                                        const mortality = calculateMortality(batch);
+                                                        return (
+                                                            <span className={`inline-flex px-2 py-1 text-xs font-semibold rounded-full ${mortality > 10
+                                                                ? 'bg-red-100 text-red-800'
+                                                                : mortality > 5
+                                                                    ? 'bg-yellow-100 text-yellow-800'
+                                                                    : 'bg-green-100 text-green-800'
+                                                                }`}>
+                                                                {mortality.toFixed(1)}%
+                                                            </span>
+                                                        );
+                                                    })()}
                                                 </td>
                                                 <td className="px-2 sm:px-4 py-3 sm:py-4 whitespace-nowrap text-sm text-gray-900">
                                                     <span className={`inline-flex px-2 py-1 text-xs font-semibold rounded-full ${batch.status === 'Closed'
@@ -209,6 +231,7 @@ const UserBatchesModule = () => {
                         batchClosures={batchClosures}
                         batches={batches}
                         batchSales={batchSales}
+                        deathsByBatch={deathsByBatch}
                         loading={loading}
                     />
                 )}
@@ -232,6 +255,7 @@ interface UserBatchClosuresTableProps {
         farmer_name: string;
     }>;
     batchSales: BatchSale[];
+    deathsByBatch: Map<number, number>;
     loading: boolean;
 }
 
@@ -239,15 +263,18 @@ const UserBatchClosuresTable: React.FC<UserBatchClosuresTableProps> = ({
     batchClosures,
     batches,
     batchSales,
+    deathsByBatch,
     loading,
 }) => {
-    const calculateMortality = (initial: number, available: number): number => {
+    const calculateMortality = (batchId: number, initial: number): number => {
         if (initial === 0) return 0;
-        return ((initial - available) / initial) * 100;
+        const deaths = deathsByBatch.get(batchId) ?? 0;
+        return (deaths / initial) * 100;
     };
 
-    // Birds sold per batch (sum of recorded sales); fall back to the
-    // closure's available count when a batch has no sales recorded.
+    // Birds sold per batch (sum of active recorded sales). Never fall back to
+    // available_chicken_count: after all sales are voided that would report
+    // phantom sales.
     const soldByBatch = useMemo(() => {
         const map = new Map<number, number>();
         batchSales.forEach(s => {
@@ -306,17 +333,25 @@ const UserBatchClosuresTable: React.FC<UserBatchClosuresTableProps> = ({
                                     </td>
                                     <td className="px-2 sm:px-4 py-3 sm:py-4 whitespace-nowrap text-sm text-gray-900">{closure.initial_chicken_count.toLocaleString()}</td>
                                     <td className="px-2 sm:px-4 py-3 sm:py-4 whitespace-nowrap text-sm text-gray-900">
-                                        {(soldByBatch.get(closure.batch_id) ?? closure.available_chicken_count).toLocaleString()}
+                                        {(soldByBatch.get(closure.batch_id) ?? 0).toLocaleString()}
                                     </td>
                                     <td className="px-2 sm:px-4 py-3 sm:py-4 whitespace-nowrap text-sm">
-                                        <span className={`px-2 py-1 rounded-full text-xs font-medium ${calculateMortality(closure.initial_chicken_count, closure.available_chicken_count) > 10
-                                            ? 'bg-red-100 text-red-800'
-                                            : calculateMortality(closure.initial_chicken_count, closure.available_chicken_count) > 5
-                                                ? 'bg-yellow-100 text-yellow-800'
-                                                : 'bg-green-100 text-green-800'
-                                            }`}>
-                                            {calculateMortality(closure.initial_chicken_count, closure.available_chicken_count).toFixed(1)}%
-                                        </span>
+                                        {(() => {
+                                            const mortality = calculateMortality(
+                                                closure.batch_id,
+                                                closure.initial_chicken_count,
+                                            );
+                                            return (
+                                                <span className={`px-2 py-1 rounded-full text-xs font-medium ${mortality > 10
+                                                    ? 'bg-red-100 text-red-800'
+                                                    : mortality > 5
+                                                        ? 'bg-yellow-100 text-yellow-800'
+                                                        : 'bg-green-100 text-green-800'
+                                                    }`}>
+                                                    {mortality.toFixed(1)}%
+                                                </span>
+                                            );
+                                        })()}
                                     </td>
                                 </tr>
                             ))

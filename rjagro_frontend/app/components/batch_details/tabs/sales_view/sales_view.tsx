@@ -1,9 +1,12 @@
 import { useState } from "react";
-import { handleAddBatchSale } from "@/app/api/batch_sales";
+import { useQuery } from "@tanstack/react-query";
+import { handleAddBatchSale, fetchBatchSaleVoids } from "@/app/api/batch_sales";
 import { AppTrader, BatchSale, BatchSalePayload, Trader } from "@/app/types/interfaces";
 import BatchSalesHeader from "./header";
 import BatchSalesList from "./list";
 import AddBatchSaleModal from "./add";
+import VoidSaleModal from "./void_sale_modal";
+import VoidHistory from "./void_history";
 
 interface BatchSalesTableProps {
     batchSales: BatchSale[];
@@ -12,6 +15,7 @@ interface BatchSalesTableProps {
     loading: boolean;
     batchId: number;
     queryClient: any;
+    isAdmin?: boolean;
 }
 
 const BatchSalesTable: React.FC<BatchSalesTableProps> = ({
@@ -21,9 +25,18 @@ const BatchSalesTable: React.FC<BatchSalesTableProps> = ({
     loading,
     batchId,
     queryClient,
+    isAdmin = false,
 }) => {
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [isSubmitting, setIsSubmitting] = useState(false);
+    const [voidSale, setVoidSale] = useState<BatchSale | null>(null);
+
+    const { data: voidHistory = [], isLoading: voidHistoryLoading } = useQuery({
+        queryKey: ["batch_sale_voids", batchId],
+        queryFn: () => fetchBatchSaleVoids(batchId),
+        enabled: isAdmin && !!batchId,
+        staleTime: 30 * 1000,
+    });
 
     const handleCreateSale = async (payload: BatchSalePayload) => {
         await handleAddBatchSale(
@@ -42,7 +55,13 @@ const BatchSalesTable: React.FC<BatchSalesTableProps> = ({
                 traders={traders}
                 appTraders={appTraders}
                 loading={loading}
+                isAdmin={isAdmin}
+                onVoidSale={(sale) => setVoidSale(sale)}
             />
+
+            {isAdmin && (
+                <VoidHistory voids={voidHistory} loading={voidHistoryLoading} />
+            )}
 
             <AddBatchSaleModal
                 isOpen={isModalOpen}
@@ -53,6 +72,17 @@ const BatchSalesTable: React.FC<BatchSalesTableProps> = ({
                 traders={traders}
                 appTraders={appTraders}
             />
+
+            {isAdmin && (
+                <VoidSaleModal
+                    sale={voidSale}
+                    isOpen={!!voidSale}
+                    onClose={() => setVoidSale(null)}
+                    onVoided={() => setVoidSale(null)}
+                    queryClient={queryClient}
+                    batchId={batchId}
+                />
+            )}
         </div>
     );
 };

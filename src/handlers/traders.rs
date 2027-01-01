@@ -1,7 +1,11 @@
 use crate::consts::{CASH_ACCOUNT_ID, RECEIVABLE_ACCOUNT_ID};
-use crate::handlers::purchases::{internal_error, update_account_balance};
+use crate::handlers::payment_idempotency::{
+    claim_payment, complete_and_commit, legacy_payment_fingerprint, parse_actor_id,
+    parse_idempotency_key, rollback, ClaimOutcome, PaymentClaim, ENDPOINT_LEGACY_TRADER_PAYMENT,
+};
+use crate::handlers::purchases::{internal_error, update_account_balances};
 use crate::models::{CreateTraderPayment, TraderLedgerEntry, TraderReceivable};
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use axum::response::IntoResponse;
 use axum::Json;
 use chrono::Utc;
@@ -18,38 +22,108 @@ use uuid::Uuid;
 
 pub async fn create_trader_payment(
     State(db): State<DatabaseConnection>,
+    Extension(sub): Extension<String>,
     Json(payload): Json<CreateTraderPayment>,
 ) -> Result<Json<trader_payments::Model>, StatusCode> {
-    let txn = db
-        .begin()
-        .await
-        .map_err(internal_error("begin transaction"))?;
+    // Global auth middleware has already authenticated the caller; this handler
+    // uses the authenticated subject for the idempotency scope and receipt actor
+    // rather than taking on broader role policy here (deferred #02 work).
+    let actor_id = parse_actor_id(&sub)?;
+    let idempotency_key = parse_idempotency_key(payload.idempotency_key.as_deref())?;
+    if payload.amount <= sea_orm::prelude::Decimal::ZERO {
+        return Err(StatusCode::BAD_REQUEST);
+    }
 
-    let txn_group_id = Uuid::new_v4();
+    // NOTE: legacy web receipts are intentionally not mirrored into
+    // `trader_ledger_entries`. Linked app traders can also have pre-cutover
+    // legacy debt, and a legacy receipt has no allocation link to distinguish
+    // which debt it settles. See TRADER_CREDIT_COLLECTIONS.md before changing
+    // this path.
+    let request_hash = legacy_payment_fingerprint(&payload);
+    let claim = PaymentClaim {
+        actor_id,
+        endpoint: ENDPOINT_LEGACY_TRADER_PAYMENT,
+        idempotency_key,
+        trader_id: payload.trader_id,
+        request_hash,
+    };
 
-    let payment = insert_payment_record(&txn, &payload, txn_group_id).await?;
+    let (txn, claim_id) = match claim_payment(&db, &claim).await? {
+        ClaimOutcome::Replay { result_id } => {
+            let payment = trader_payments::Entity::find_by_id(result_id)
+                .one(&db)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+            return Ok(Json(payment));
+        }
+        ClaimOutcome::Claimed { txn, claim_id } => (txn, claim_id),
+    };
 
-    process_payment_ledger(&txn, &payload, payment.payment_id, txn_group_id).await?;
+    let effect = async {
+        let txn_group_id = Uuid::new_v4();
+        let payment = insert_trader_payment_record(
+            &txn,
+            payload.trader_id,
+            payload.amount,
+            payload.payment_date,
+            payload.payment_mode.clone(),
+            payload.reference_number.clone(),
+            payload.notes.clone(),
+            Some(actor_id),
+            txn_group_id,
+        )
+        .await?;
 
-    txn.commit()
-        .await
-        .map_err(internal_error("commit transaction"))?;
+        post_trader_payment_journal(
+            &txn,
+            payload.trader_id,
+            payload.amount,
+            payload.payment_date,
+            payment.payment_id,
+            txn_group_id,
+            payload.reference_number.clone(),
+            actor_id,
+        )
+        .await?;
+        Ok::<_, StatusCode>(payment)
+    }
+    .await;
 
-    Ok(Json(payment))
+    match effect {
+        Ok(payment) => {
+            let result_id = payment.payment_id;
+            complete_and_commit(txn, claim_id, result_id).await?;
+            Ok(Json(payment))
+        }
+        Err(status) => {
+            rollback(txn).await;
+            Err(status)
+        }
+    }
 }
 
-async fn insert_payment_record<C: TransactionTrait + sea_orm::ConnectionTrait>(
+/// Insert the legacy receipt row (`trader_payments`) used by both the web route
+/// and app-ledger collections.
+pub(crate) async fn insert_trader_payment_record<C: TransactionTrait + sea_orm::ConnectionTrait>(
     txn: &C,
-    payload: &CreateTraderPayment,
+    trader_id: i32,
+    amount: sea_orm::prelude::Decimal,
+    payment_date: chrono::NaiveDate,
+    payment_mode: Option<String>,
+    reference_number: Option<String>,
+    notes: Option<String>,
+    created_by: Option<i32>,
     txn_group_id: Uuid,
 ) -> Result<trader_payments::Model, StatusCode> {
     let new_payment = trader_payments::ActiveModel {
-        trader_id: Set(payload.trader_id),
-        amount: Set(payload.amount),
-        payment_date: Set(payload.payment_date),
-        payment_mode: Set(payload.payment_mode.clone()),
-        reference_number: Set(payload.reference_number.clone()),
-        notes: Set(payload.notes.clone()),
+        trader_id: Set(trader_id),
+        amount: Set(amount),
+        payment_date: Set(payment_date),
+        payment_mode: Set(payment_mode),
+        reference_number: Set(reference_number),
+        notes: Set(notes),
+        created_by: Set(created_by),
         txn_group_id: Set(Some(txn_group_id)),
         created_at: Set(Utc::now().into()),
         ..Default::default()
@@ -61,29 +135,33 @@ async fn insert_payment_record<C: TransactionTrait + sea_orm::ConnectionTrait>(
         .map_err(internal_error("insert trader payment"))
 }
 
-async fn process_payment_ledger<C: TransactionTrait + sea_orm::ConnectionTrait>(
+/// Post one balanced collection journal (Dr pooled 101 / Cr receivable 110) and
+/// update both account balances. Cash and bank both use the existing pooled 101
+/// account; the channel is preserved on the receipt rows.
+pub(crate) async fn post_trader_payment_journal<C: TransactionTrait + sea_orm::ConnectionTrait>(
     txn: &C,
-    payload: &CreateTraderPayment,
+    trader_id: i32,
+    amount: sea_orm::prelude::Decimal,
+    payment_date: chrono::NaiveDate,
     payment_id: i32,
     txn_group_id: Uuid,
+    reference_number: Option<String>,
+    created_by: i32,
 ) -> Result<(), StatusCode> {
-    let amount = payload.amount;
     let receivable_account_id = RECEIVABLE_ACCOUNT_ID;
-    let bank_acct_id = CASH_ACCOUNT_ID;
+    let cash_account_id = CASH_ACCOUNT_ID;
 
     let receivable_entry = ledger_entries::ActiveModel {
         account_id: Set(receivable_account_id),
         debit: Set(None),
         credit: Set(Some(amount)),
-        txn_date: Set(payload.payment_date),
+        txn_date: Set(payment_date),
         reference_table: Set(Some("trader_payments".into())),
         reference_id: Set(Some(payment_id)),
-        narration: Set(Some(
-            format!("Received from Trader #{}", payload.trader_id,),
-        )),
+        narration: Set(Some(format!("Received from Trader #{}", trader_id))),
         txn_group_id: Set(txn_group_id),
         created_at: Set(Utc::now().into()),
-        created_by: Set(Some(payload.created_by)),
+        created_by: Set(Some(created_by)),
         ..Default::default()
     };
 
@@ -92,30 +170,35 @@ async fn process_payment_ledger<C: TransactionTrait + sea_orm::ConnectionTrait>(
         .await
         .map_err(internal_error("insert ledger receivable"))?;
 
-    let credit_entry = ledger_entries::ActiveModel {
-        account_id: Set(bank_acct_id),
+    let cash_entry = ledger_entries::ActiveModel {
+        account_id: Set(cash_account_id),
         credit: Set(None),
         debit: Set(Some(amount)),
-        txn_date: Set(payload.payment_date),
+        txn_date: Set(payment_date),
         reference_table: Set(Some("trader_payments".into())),
         reference_id: Set(Some(payment_id)),
-        narration: Set(Some(format!("Payment Ref: {:?}", payload.reference_number))),
+        narration: Set(Some(format!("Payment Ref: {:?}", reference_number))),
         txn_group_id: Set(txn_group_id),
         created_at: Set(Utc::now().into()),
-        created_by: Set(Some(payload.created_by)),
+        created_by: Set(Some(created_by)),
         ..Default::default()
     };
 
-    credit_entry
+    cash_entry
         .insert(txn)
         .await
         .map_err(internal_error("insert ledger credit"))?;
 
-    // 1. Crediting the receivable account decreases the asset
-    update_account_balance(txn, receivable_account_id, Some(amount), false).await?;
-
-    // 2. Credit the Bank Account (Asset) -> Asset DECREASES
-    update_account_balance(txn, bank_acct_id, Some(amount), true).await?;
+    // Crediting receivable decreases the asset; debiting pooled cash increases it.
+    // Apply in ascending account id order (101 then 110) to avoid lock cycles.
+    update_account_balances(
+        txn,
+        vec![
+            (cash_account_id, amount, true),
+            (receivable_account_id, amount, false),
+        ],
+    )
+    .await?;
 
     Ok(())
 }
@@ -124,9 +207,19 @@ pub async fn get_trader_receivables(
     State(db): State<DatabaseConnection>,
     Path(trader_id): Path<i32>,
 ) -> Result<Json<Vec<TraderReceivable>>, StatusCode> {
-    let payables = batch_sales::Entity::find()
+    let voided = crate::handlers::batch_sales::voided_sale_ids(&db)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to fetch batch sale voids: {:?}", e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    let mut query = batch_sales::Entity::find()
         .filter(batch_sales::Column::TraderId.eq(trader_id))
-        .filter(batch_sales::Column::PaymentType.eq(PaymentType::Receivable))
+        .filter(batch_sales::Column::PaymentType.eq(PaymentType::Receivable));
+    if !voided.is_empty() {
+        query = query.filter(batch_sales::Column::Id.is_not_in(voided));
+    }
+    let payables = query
         .order_by_desc(batch_sales::Column::CreatedAt)
         .all(&db)
         .await
@@ -189,6 +282,9 @@ pub async fn get_trader_ledger_handler(
             CAST(payment_type AS TEXT) AS entry_type
         FROM batch_sales 
         WHERE trader_id = $1
+          AND NOT EXISTS (
+              SELECT 1 FROM batch_sale_voids v WHERE v.sale_id = batch_sales.id
+          )
 
         UNION ALL
 
