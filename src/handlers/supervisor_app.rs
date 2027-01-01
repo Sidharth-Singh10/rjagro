@@ -382,6 +382,7 @@ async fn close_order_in_txn(
         trader_id: Set(legacy_trader_id),
         app_trader_id: Set(Some(order.trader_id)),
         order_id: Set(Some(order_id)),
+        sale_origin: Set(Some("ORDER".to_string())),
         avg_weight: Set(avg_weight),
         rate: Set(payload.entry_rate),
         quantity: Set(Decimal::from(payload.actual_birds)),

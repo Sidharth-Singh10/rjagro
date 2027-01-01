@@ -7,7 +7,7 @@ use entity::{sea_orm_active_enums::RequirementStatus, *};
 use sea_orm::prelude::Decimal;
 use sea_orm::EntityTrait;
 use sea_orm::TransactionTrait;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, Set};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, QuerySelect, Set};
 use tracing::error;
 use uuid::Uuid;
 
@@ -387,29 +387,42 @@ pub async fn create_batch_closure_summary(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    // Lock the owning batch before reading sales or summary so closure summary
+    // saves serialize with sale/void flows on the same batch.
+    let locked_batch = batches::Entity::find_by_id(payload.batch_id)
+        .lock_exclusive()
+        .one(&txn)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
     let total_expenses = compute_total_expenses(&txn, payload.batch_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    // Authoritative revenue: sum of recorded sales for the batch.
-    // Falls back to the payload value (manual adjustment) when no sales exist.
+    // Authoritative revenue: sum of active (non-voided) recorded sales.
+    // Only fall back to the payload's manual value when the batch has no sale
+    // history at all. If every sale was voided, revenue must be zero rather
+    // than restoring a stale payload value.
     use sea_orm::{ColumnTrait, QueryFilter};
-    let voided = crate::handlers::batch_sales::voided_sale_ids(&txn)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut sales_query = batch_sales::Entity::find()
-        .filter(batch_sales::Column::BatchId.eq(payload.batch_id));
-    if !voided.is_empty() {
-        sales_query = sales_query.filter(batch_sales::Column::Id.is_not_in(voided));
-    }
-    let sales_total: Decimal = sales_query
+    let all_sales = batch_sales::Entity::find()
+        .filter(batch_sales::Column::BatchId.eq(payload.batch_id))
         .all(&txn)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let has_sale_history = !all_sales.is_empty();
+    let voided: std::collections::HashSet<i32> =
+        crate::handlers::batch_sales::voided_sale_ids(&txn)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .into_iter()
+            .collect();
+    let sales_total: Decimal = all_sales
         .iter()
+        .filter(|s| !voided.contains(&s.id))
         .map(|s| s.value)
         .sum();
-    let revenue = if sales_total > Decimal::ZERO {
+    let revenue = if has_sale_history {
         sales_total
     } else {
         payload.revenue
@@ -436,12 +449,7 @@ pub async fn create_batch_closure_summary(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-        let mut batch: batches::ActiveModel = batches::Entity::find_by_id(payload.batch_id)
-            .one(&txn)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .ok_or(StatusCode::NOT_FOUND)?
-            .into();
+        let mut batch: batches::ActiveModel = locked_batch.clone().into();
 
         batch.status = Set(Some(BatchStatus::Closed));
         batch.end_date = Set(payload.end_date);
@@ -474,12 +482,7 @@ pub async fn create_batch_closure_summary(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let mut batch: batches::ActiveModel = batches::Entity::find_by_id(payload.batch_id)
-        .one(&txn)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?
-        .into();
+    let mut batch: batches::ActiveModel = locked_batch.into();
 
     batch.status = Set(Some(BatchStatus::Closed));
     batch.end_date = Set(payload.end_date);

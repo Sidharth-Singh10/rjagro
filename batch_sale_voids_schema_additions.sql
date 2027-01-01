@@ -28,6 +28,25 @@ BEGIN
 END $$;
 
 -- -----------------------------------------------------------------------------
+-- Explicit provenance for new sales. Historical rows stay NULL (unknown) and
+-- are refused by the void endpoint until reconciled; no historical backfill.
+-- -----------------------------------------------------------------------------
+ALTER TABLE public.batch_sales
+    ADD COLUMN IF NOT EXISTS sale_origin character varying(20);
+
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conname = 'batch_sales_sale_origin_check'
+    ) THEN
+        ALTER TABLE public.batch_sales
+            ADD CONSTRAINT batch_sales_sale_origin_check
+            CHECK (sale_origin IS NULL OR sale_origin IN ('DIRECT', 'ORDER'));
+    END IF;
+END $$;
+
+-- -----------------------------------------------------------------------------
 -- Immutable void record: one row per voided sale.
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS public.batch_sale_voids (

@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use crate::consts::round_money;
 use chrono::{NaiveDate, Utc};
 use entity::sea_orm_active_enums::{LedgerEntryType, OrderStatus, PaymentMode, UserRole};
@@ -216,12 +218,23 @@ async fn build_ledger(
     from: Option<NaiveDate>,
     to: Option<NaiveDate>,
 ) -> Result<TraderLedgerResponse, StatusCode> {
-    let confirmed = orders::Entity::find()
+    let order_charges = orders::Entity::find()
         .filter(orders::Column::TraderId.eq(trader_id))
-        .filter(orders::Column::Status.eq(OrderStatus::Confirmed))
+        .filter(
+            orders::Column::Status
+                .is_in([OrderStatus::Confirmed, OrderStatus::Reversed]),
+        )
         .all(db)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let order_void_dates: HashMap<i32, sea_orm::prelude::DateTimeWithTimeZone> =
+        crate::handlers::batch_sales::order_sale_voids_for_trader(db, trader_id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .into_iter()
+            .map(|row| (row.order_id, row.voided_at))
+            .collect();
 
     let payments = trader_ledger_entries::Entity::find()
         .filter(trader_ledger_entries::Column::TraderId.eq(trader_id))
@@ -259,22 +272,45 @@ async fn build_ledger(
     let mut total_payments = Decimal::ZERO;
     let mut entries: Vec<LedgerEntryView> = Vec::new();
 
-    for o in confirmed {
-        if !in_range(debit_date(&o)) {
-            continue;
-        }
+    for o in order_charges {
         let amount = o.total_amount.unwrap_or_default();
-        total_debits += amount;
-        entries.push(LedgerEntryView {
-            id: None,
-            order_id: Some(o.order_id),
-            inquiry_number: Some(o.inquiry_number),
-            entry_type: "debit".to_string(),
-            amount,
-            payment_mode: None,
-            screenshot_url: None,
-            created_at: o.confirmed_at.unwrap_or(o.created_at),
-        });
+        let debit_at = o.confirmed_at.unwrap_or(o.created_at);
+
+        if in_range(debit_date(&o)) {
+            total_debits += amount;
+            entries.push(LedgerEntryView {
+                id: None,
+                order_id: Some(o.order_id),
+                inquiry_number: Some(o.inquiry_number.clone()),
+                entry_type: "debit".to_string(),
+                amount,
+                payment_mode: None,
+                screenshot_url: None,
+                created_at: debit_at,
+            });
+        }
+
+        // A reversed order sale keeps its pre-void debit in history and gets
+        // a compensating reversal dated on the actual void date, so the
+        // lifetime net is zero instead of the historical debit disappearing.
+        if o.status == OrderStatus::Reversed {
+            let voided_at = *order_void_dates
+                .get(&o.order_id)
+                .ok_or(StatusCode::CONFLICT)?;
+            if in_range(voided_at.date_naive()) {
+                total_debits -= amount;
+                entries.push(LedgerEntryView {
+                    id: None,
+                    order_id: Some(o.order_id),
+                    inquiry_number: Some(o.inquiry_number),
+                    entry_type: "reversal".to_string(),
+                    amount,
+                    payment_mode: None,
+                    screenshot_url: None,
+                    created_at: voided_at,
+                });
+            }
+        }
     }
 
     for p in payments {

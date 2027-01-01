@@ -100,6 +100,9 @@ of NULLs but only one sale per non-null order id.
 - One audited void per sale (`batch_sale_voids.sale_id` unique); originals and
   payments are preserved (INV-8). `order_id` (issue 04) links order-generated
   sales; direct app debits link via `trader_ledger_entries.batch_sale_id`.
+- `sale_origin` is `'DIRECT'` for new web-form sales and `'ORDER'` for new
+  supervisor-closed sales. Historical rows stay NULL and fail closed on void
+  until reconciled; no historical backfill.
 - `order_id` is set only on supervisor order close, is unique when non-null,
   and references `orders(order_id)`.
 - `order_id` was added after the 2026-09-18 schema snapshot; run

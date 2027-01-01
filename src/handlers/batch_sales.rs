@@ -14,7 +14,6 @@ use entity::batch_allocation_lines;
 use entity::batch_closure_summary;
 use entity::batch_sale_voids;
 use entity::batch_sales;
-use entity::ledger_accounts;
 use entity::ledger_entries;
 use entity::sea_orm_active_enums::{LedgerEntryType, OrderStatus, PaymentType, UserRole};
 use entity::stock_returns;
@@ -112,6 +111,7 @@ pub async fn create_batch_sale(
         // Direct sales are never linked to an order; only supervisor close
         // writes batch_sales.order_id.
         order_id: Set(None),
+        sale_origin: Set(Some("DIRECT".to_string())),
         avg_weight: Set(payload.avg_weight),
         rate: Set(payload.rate),
         quantity: Set(payload.quantity),
@@ -356,7 +356,7 @@ pub(crate) fn plan_ledger_reversal(
     entries: &[ledger_entries::Model],
     sale_value: Decimal,
 ) -> Result<Vec<PlannedReversalLeg>, StatusCode> {
-    if entries.is_empty() || sale_value < Decimal::ZERO {
+    if entries.len() != 2 || sale_value <= Decimal::ZERO {
         return Err(StatusCode::CONFLICT);
     }
 
@@ -367,37 +367,111 @@ pub(crate) fn plan_ledger_reversal(
 
     let mut total_debit = Decimal::ZERO;
     let mut total_credit = Decimal::ZERO;
-    let mut legs = Vec::with_capacity(entries.len());
+    let mut debit_account: Option<i32> = None;
+    let mut credit_account: Option<i32> = None;
 
     for entry in entries {
         match (entry.debit, entry.credit) {
-            (Some(debit), None) if debit >= Decimal::ZERO => {
+            (Some(debit), None) if debit > Decimal::ZERO => {
+                if debit_account.replace(entry.account_id).is_some() {
+                    return Err(StatusCode::CONFLICT);
+                }
                 total_debit += debit;
-                legs.push(PlannedReversalLeg {
-                    account_id: entry.account_id,
-                    debit: None,
-                    credit: Some(debit),
-                    original_side: OriginalLedgerSide::Debit,
-                });
             }
-            (None, Some(credit)) if credit >= Decimal::ZERO => {
+            (None, Some(credit)) if credit > Decimal::ZERO => {
+                if credit_account.replace(entry.account_id).is_some() {
+                    return Err(StatusCode::CONFLICT);
+                }
                 total_credit += credit;
-                legs.push(PlannedReversalLeg {
-                    account_id: entry.account_id,
-                    debit: Some(credit),
-                    credit: None,
-                    original_side: OriginalLedgerSide::Credit,
-                });
             }
             _ => return Err(StatusCode::CONFLICT),
         }
     }
 
-    if total_debit != total_credit || total_debit != sale_value {
+    if total_debit != total_credit
+        || total_debit != sale_value
+        || debit_account.is_none()
+        || credit_account.is_none()
+        || debit_account == credit_account
+    {
         return Err(StatusCode::CONFLICT);
     }
 
+    let mut legs = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match (entry.debit, entry.credit) {
+            (Some(debit), None) => legs.push(PlannedReversalLeg {
+                account_id: entry.account_id,
+                debit: None,
+                credit: Some(debit),
+                original_side: OriginalLedgerSide::Debit,
+            }),
+            (None, Some(credit)) => legs.push(PlannedReversalLeg {
+                account_id: entry.account_id,
+                debit: Some(credit),
+                credit: None,
+                original_side: OriginalLedgerSide::Credit,
+            }),
+            _ => return Err(StatusCode::CONFLICT),
+        }
+    }
+
     Ok(legs)
+}
+
+/// Void date per order-linked sale for a trader, used by the app ledger to
+/// keep the original order debit visible in history and append a compensating
+/// reversal on the actual void date.
+pub(crate) struct OrderSaleVoidRow {
+    pub order_id: i32,
+    pub voided_at: sea_orm::prelude::DateTimeWithTimeZone,
+}
+
+pub(crate) async fn order_sale_voids_for_trader<C: ConnectionTrait>(
+    conn: &C,
+    trader_id: i32,
+) -> Result<Vec<OrderSaleVoidRow>, sea_orm::DbErr> {
+    let rows = conn
+        .query_all(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            r#"
+            SELECT s.order_id, v.voided_at
+            FROM batch_sale_voids v
+            JOIN batch_sales s ON s.id = v.sale_id
+            JOIN orders o ON o.order_id = s.order_id
+            WHERE s.order_id IS NOT NULL
+              AND o.trader_id = $1
+            ORDER BY v.voided_at ASC, v.void_id ASC
+            "#,
+            vec![trader_id.into()],
+        ))
+        .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        out.push(OrderSaleVoidRow {
+            order_id: row.try_get("", "order_id")?,
+            voided_at: row.try_get("", "voided_at")?,
+        });
+    }
+    Ok(out)
+}
+
+async fn lock_row_no_key(
+    txn: &DatabaseTransaction,
+    sql: &'static str,
+    id: i32,
+    operation: &'static str,
+) -> Result<bool, StatusCode> {
+    let row = txn
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            sql,
+            vec![id.into()],
+        ))
+        .await
+        .map_err(internal_error(operation))?;
+    Ok(row.is_some())
 }
 
 enum VoidOrigin {
@@ -413,13 +487,53 @@ async fn void_batch_sale_in_txn(
     actor_id: i32,
     reason: &str,
 ) -> Result<batch_sale_voids::Model, StatusCode> {
-    // 1. Serialize every void attempt on this sale.
+    // 0. Discover the owning batch without locking, then acquire locks in the
+    // shared order: batch -> sale -> order -> accounts ascending -> summary.
+    // FOR NO KEY UPDATE is used because these rows are FK targets.
+    let batch_id: i32 = {
+        let row = txn
+            .query_one(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT batch_id FROM batch_sales WHERE id = $1",
+                vec![sale_id.into()],
+            ))
+            .await
+            .map_err(internal_error("read batch id for sale void"))?;
+        let row = row.ok_or(StatusCode::NOT_FOUND)?;
+        row.try_get("", "batch_id")
+            .map_err(internal_error("decode batch id for sale void"))?
+    };
+
+    if !lock_row_no_key(
+        txn,
+        "SELECT batch_id FROM batches WHERE batch_id = $1 FOR NO KEY UPDATE",
+        batch_id,
+        "lock owning batch for sale void",
+    )
+    .await?
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+
+    if !lock_row_no_key(
+        txn,
+        "SELECT id FROM batch_sales WHERE id = $1 FOR NO KEY UPDATE",
+        sale_id,
+        "lock batch sale for void",
+    )
+    .await?
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+
     let sale = batch_sales::Entity::find_by_id(sale_id)
-        .lock_exclusive()
         .one(txn)
         .await
-        .map_err(internal_error("lock batch sale for void"))?
+        .map_err(internal_error("fetch locked batch sale for void"))?
         .ok_or(StatusCode::NOT_FOUND)?;
+    if sale.batch_id != batch_id {
+        return Err(StatusCode::CONFLICT);
+    }
 
     // One void per sale. A repeat attempt is a conflict, never a second reversal.
     if batch_sale_voids::Entity::find()
@@ -439,41 +553,62 @@ async fn void_batch_sale_in_txn(
         return Err(StatusCode::CONFLICT);
     }
 
-    // 2. Read the issue-04 order link. Raw query keeps this branch compatible
-    // with the entity field added by issue 04 during integration.
-    let order_id: Option<i32> = {
-        let row = txn
-            .query_one(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "SELECT order_id FROM batch_sales WHERE id = $1",
-                vec![sale_id.into()],
-            ))
-            .await
-            .map_err(internal_error("read batch_sales.order_id"))?
-            .ok_or(StatusCode::NOT_FOUND)?;
-        row.try_get("", "order_id")
-            .map_err(internal_error("decode batch_sales.order_id"))?
+    // 1. Classify provenance strictly. New direct sales are explicitly marked
+    // DIRECT; supervisor sales carry order_id (and ORDER). Pre-cutover rows
+    // with NULL origin and no order link are refused instead of guessed.
+    let order_id = sale.order_id;
+    let origin_tag = sale.sale_origin.as_deref();
+    if let Some(tag) = origin_tag {
+        if tag != "DIRECT" && tag != "ORDER" {
+            return Err(StatusCode::CONFLICT);
+        }
+    }
+    if order_id.is_some() {
+        if origin_tag == Some("DIRECT") {
+            return Err(StatusCode::CONFLICT);
+        }
+    } else if origin_tag != Some("DIRECT") {
+        // Covers NULL origin legacy sales (including pre-04 order sales whose
+        // app-trader link may since have drifted) and inconsistent ORDER tags.
+        return Err(StatusCode::CONFLICT);
+    }
+
+    // 2. Lock the order (if linked) before validating origin links.
+    let locked_order = if let Some(order_id) = order_id {
+        if !lock_row_no_key(
+            txn,
+            "SELECT order_id FROM orders WHERE order_id = $1 FOR NO KEY UPDATE",
+            order_id,
+            "lock linked order for sale void",
+        )
+        .await?
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        Some(
+            orders::Entity::find_by_id(order_id)
+                .one(txn)
+                .await
+                .map_err(internal_error("fetch locked order for sale void"))?
+                .ok_or(StatusCode::CONFLICT)?,
+        )
+    } else {
+        None
     };
 
-    // 3. Lock and validate the original sale journal, then plan exact inverses.
+    // 3. Validate the original sale journal, then plan exact inverses.
+    // Original journal rows are immutable after posting (voids append new rows).
     let original_entries = ledger_entries::Entity::find()
         .filter(ledger_entries::Column::ReferenceTable.eq(Some("batch_sales".to_string())))
         .filter(ledger_entries::Column::ReferenceId.eq(Some(sale_id)))
         .order_by_asc(ledger_entries::Column::EntryId)
-        .lock_exclusive()
         .all(txn)
         .await
-        .map_err(internal_error("lock original sale ledger entries"))?;
+        .map_err(internal_error("read original sale ledger entries"))?;
     let reversal_legs = plan_ledger_reversal(&original_entries, sale.value)?;
 
     // 4. Identify the sale's origin and validate its linked debt exactly.
-    let origin = if let Some(order_id) = order_id {
-        let order = orders::Entity::find_by_id(order_id)
-            .lock_exclusive()
-            .one(txn)
-            .await
-            .map_err(internal_error("lock linked order for sale void"))?
-            .ok_or(StatusCode::CONFLICT)?;
+    let origin = if let Some(order) = locked_order {
         if order.status != OrderStatus::Confirmed {
             return Err(StatusCode::CONFLICT);
         }
@@ -484,16 +619,19 @@ async fn void_batch_sale_in_txn(
         {
             return Err(StatusCode::CONFLICT);
         }
-        let app_trader = app_traders::Entity::find_by_id(order.trader_id)
-            .one(txn)
-            .await
-            .map_err(internal_error("load order trader for sale void"))?
-            .ok_or(StatusCode::CONFLICT)?;
-        if app_trader.linked_trader_id != Some(sale.trader_id) {
-            return Err(StatusCode::CONFLICT);
-        }
         if let Some(app_trader_id) = sale.app_trader_id {
             if app_trader_id != order.trader_id {
+                return Err(StatusCode::CONFLICT);
+            }
+        } else {
+            // Older explicit order links without app_trader_id: require the
+            // current link to match the sale's legacy trader.
+            let app_trader = app_traders::Entity::find_by_id(order.trader_id)
+                .one(txn)
+                .await
+                .map_err(internal_error("load order trader for sale void"))?
+                .ok_or(StatusCode::CONFLICT)?;
+            if app_trader.linked_trader_id != Some(sale.trader_id) {
                 return Err(StatusCode::CONFLICT);
             }
         }
@@ -501,7 +639,6 @@ async fn void_batch_sale_in_txn(
         // manual app-ledger row would make the reversal ambiguous/double.
         let linked_manual = trader_ledger_entries::Entity::find()
             .filter(trader_ledger_entries::Column::BatchSaleId.eq(Some(sale_id)))
-            .lock_exclusive()
             .all(txn)
             .await
             .map_err(internal_error("check manual debit on order sale"))?;
@@ -513,10 +650,9 @@ async fn void_batch_sale_in_txn(
         let linked = trader_ledger_entries::Entity::find()
             .filter(trader_ledger_entries::Column::BatchSaleId.eq(Some(sale_id)))
             .order_by_asc(trader_ledger_entries::Column::Id)
-            .lock_exclusive()
             .all(txn)
             .await
-            .map_err(internal_error("lock linked manual app debit"))?;
+            .map_err(internal_error("read linked manual app debit"))?;
         if sale.payment_type == PaymentType::Receivable {
             if linked.len() != 1 {
                 return Err(StatusCode::CONFLICT);
@@ -540,62 +676,62 @@ async fn void_batch_sale_in_txn(
             VoidOrigin::DirectAppNoDebit
         }
     } else {
+        // Explicit new direct sale to a legacy trader (no app trader debit).
         let linked = trader_ledger_entries::Entity::find()
             .filter(trader_ledger_entries::Column::BatchSaleId.eq(Some(sale_id)))
-            .lock_exclusive()
             .all(txn)
             .await
-            .map_err(internal_error(
-                "check unexpected manual debit on legacy sale",
-            ))?;
+            .map_err(internal_error("check unexpected manual debit on direct sale"))?;
         if !linked.is_empty() {
             return Err(StatusCode::CONFLICT);
-        }
-
-        // An unlinked historical sale to a legacy trader may actually be a
-        // pre-04 supervisor order sale (which has no app_trader_id either).
-        // Refuse to void it while a confirmed order for the same linked trader
-        // and batch exists; reconcile it explicitly instead of guessing.
-        let confirmed_orders = orders::Entity::find()
-            .filter(orders::Column::BatchId.eq(sale.batch_id))
-            .filter(orders::Column::Status.eq(OrderStatus::Confirmed))
-            .all(txn)
-            .await
-            .map_err(internal_error("check ambiguous legacy order sale"))?;
-        if !confirmed_orders.is_empty() {
-            let trader_ids: Vec<i32> = confirmed_orders
-                .iter()
-                .map(|o| o.trader_id)
-                .collect::<std::collections::HashSet<_>>()
-                .into_iter()
-                .collect();
-            let order_traders = app_traders::Entity::find()
-                .filter(app_traders::Column::Id.is_in(trader_ids))
-                .all(txn)
-                .await
-                .map_err(internal_error("load app traders for legacy order check"))?;
-            if order_traders
-                .iter()
-                .any(|t| t.linked_trader_id == Some(sale.trader_id))
-            {
-                return Err(StatusCode::CONFLICT);
-            }
         }
         VoidOrigin::DirectLegacy
     };
 
-    // 5. Lock the closure summary (if any) and validate the stock/revenue it
-    // holds before writing anything.
-    let summaries = batch_closure_summary::Entity::find()
-        .filter(batch_closure_summary::Column::BatchId.eq(sale.batch_id))
-        .lock_exclusive()
-        .all(txn)
+    // 5. Lock all affected accounts in ascending id order.
+    let mut account_ids: Vec<i32> = reversal_legs.iter().map(|l| l.account_id).collect();
+    account_ids.sort_unstable();
+    account_ids.dedup();
+    for account_id in account_ids {
+        if !lock_row_no_key(
+            txn,
+            "SELECT account_id FROM ledger_accounts WHERE account_id = $1 FOR NO KEY UPDATE",
+            account_id,
+            "lock ledger account for sale void",
+        )
+        .await?
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+    }
+
+    // 6. Lock the closure summary last (if any) and validate it before writing.
+    let summary_ids = txn
+        .query_all(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT id FROM batch_closure_summary WHERE batch_id = $1 ORDER BY id FOR NO KEY UPDATE",
+            vec![sale.batch_id.into()],
+        ))
         .await
         .map_err(internal_error("lock batch closure summary for void"))?;
-    if summaries.len() > 1 {
+    if summary_ids.len() > 1 {
         return Err(StatusCode::CONFLICT);
     }
-    let summary = summaries.into_iter().next();
+    let summary = if let Some(row) = summary_ids.first() {
+        let summary_id: i32 = row
+            .try_get("", "id")
+            .map_err(internal_error("decode batch closure summary id"))?;
+        Some(
+            batch_closure_summary::Entity::find_by_id(summary_id)
+                .one(txn)
+                .await
+                .map_err(internal_error("fetch locked batch closure summary"))?
+                .ok_or(StatusCode::CONFLICT)?,
+        )
+    } else {
+        None
+    };
+
     let summary_qty = if let Some(ref summary) = summary {
         if summary.revenue < sale.value {
             return Err(StatusCode::CONFLICT);
@@ -610,20 +746,7 @@ async fn void_batch_sale_in_txn(
         None
     };
 
-    // Lock all affected accounts in id order before mutating balances.
-    let mut account_ids: Vec<i32> = reversal_legs.iter().map(|l| l.account_id).collect();
-    account_ids.sort_unstable();
-    account_ids.dedup();
-    for account_id in account_ids {
-        ledger_accounts::Entity::find_by_id(account_id)
-            .lock_exclusive()
-            .one(txn)
-            .await
-            .map_err(internal_error("lock ledger account for sale void"))?
-            .ok_or(StatusCode::CONFLICT)?;
-    }
-
-    // 6. Append the immutable void record.
+    // 7. Append the immutable void record.
     let voided_at: chrono::DateTime<chrono::FixedOffset> = Utc::now().into();
     let txn_group_id = Uuid::new_v4();
     let void = batch_sale_voids::ActiveModel {
@@ -638,7 +761,7 @@ async fn void_batch_sale_in_txn(
     .await
     .map_err(internal_error("insert batch sale void"))?;
 
-    // 7. Append inverse journal postings for the actual original accounts and
+    // 8. Append inverse journal postings for the actual original accounts and
     // amounts, and apply the matching balance deltas.
     for leg in &reversal_legs {
         ledger_entries::ActiveModel {
@@ -670,7 +793,7 @@ async fn void_batch_sale_in_txn(
         .await?;
     }
 
-    // 8. Reverse the linked debt exactly once.
+    // 9. Reverse the linked debt exactly once.
     match origin {
         VoidOrigin::Order(order) => {
             let order_id = order.order_id;
@@ -718,7 +841,7 @@ async fn void_batch_sale_in_txn(
         VoidOrigin::DirectAppNoDebit | VoidOrigin::DirectLegacy => {}
     }
 
-    // 9. Restore stock and recompute batch revenue/profit once.
+    // 10. Restore stock and recompute batch revenue/profit once.
     if let Some(summary) = summary {
         let qty = summary_qty.expect("validated with summary");
         let total_expenses = compute_total_expenses(txn, sale.batch_id)
@@ -762,7 +885,6 @@ pub async fn void_batch_sale(
                 .await
                 .map_err(internal_error("commit void transaction"))?;
             Ok(Json(void))
-        }
         }
         Err(status) => {
             let _ = txn.rollback().await;
@@ -1036,6 +1158,47 @@ mod tests {
         ];
         assert_eq!(
             plan_ledger_reversal(&negative, value),
+            Err(StatusCode::CONFLICT)
+        );
+        // Missing credit leg.
+        let missing_credit = vec![sale_entry(110, Some(value), None, group)];
+        assert_eq!(
+            plan_ledger_reversal(&missing_credit, value),
+            Err(StatusCode::CONFLICT)
+        );
+        // Missing debit leg.
+        let missing_debit = vec![sale_entry(108, None, Some(value), group)];
+        assert_eq!(
+            plan_ledger_reversal(&missing_debit, value),
+            Err(StatusCode::CONFLICT)
+        );
+        // Same account on both sides.
+        let same_account = vec![
+            sale_entry(110, Some(value), None, group),
+            sale_entry(110, None, Some(value), group),
+        ];
+        assert_eq!(
+            plan_ledger_reversal(&same_account, value),
+            Err(StatusCode::CONFLICT)
+        );
+        // Extra/incomplete zero-value journal.
+        let zero_value = Decimal::ZERO;
+        let zero_entries = vec![
+            sale_entry(110, Some(zero_value), None, group),
+            sale_entry(108, None, Some(zero_value), group),
+        ];
+        assert_eq!(
+            plan_ledger_reversal(&zero_entries, zero_value),
+            Err(StatusCode::CONFLICT)
+        );
+        // Extra legs are rejected even when both sides exist.
+        let extra_leg = vec![
+            sale_entry(110, Some(value), None, group),
+            sale_entry(108, None, Some(value), group),
+            sale_entry(101, Some(Decimal::ZERO), None, group),
+        ];
+        assert_eq!(
+            plan_ledger_reversal(&extra_leg, value),
             Err(StatusCode::CONFLICT)
         );
     }

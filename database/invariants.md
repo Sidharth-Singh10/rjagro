@@ -218,9 +218,12 @@ Before the repair all 15 chick lots with a rounding residual showed up here, and
 actor and timestamp, references one sale (`sale_id` unique), and owns exactly
 one balanced inverse journal group. Active totals exclude voided sales while
 the original sale, journal, trader-ledger debits and payments remain. A linked
-confirmed order becomes `REVERSED`; a direct app receivable debit gets one
-linked `reversal` trader-ledger row. Voiding does not modify or delete
-payments.
+confirmed order becomes `REVERSED` and keeps its original order debit in app
+statements plus a compensating reversal on the void date; a direct app
+receivable debit gets one linked `reversal` trader-ledger row. New direct sales
+carry `sale_origin = 'DIRECT'`; pre-cutover rows with NULL origin/order links
+fail closed (`409`). Voiding does not modify or delete payments and never uses
+heuristic matching.
 
 **Evidence:** `batch_sale_voids_schema_additions.sql`,
 `src/handlers/batch_sales.rs` (`void_batch_sale`, `plan_ledger_reversal`),

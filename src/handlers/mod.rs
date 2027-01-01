@@ -4,6 +4,8 @@ pub mod audit;
 pub mod backups;
 pub mod batch_requirements;
 pub mod batch_sales;
+#[cfg(test)]
+mod batch_sales_void_tests;
 pub mod batches;
 pub mod bird_count_history;
 pub mod farms;

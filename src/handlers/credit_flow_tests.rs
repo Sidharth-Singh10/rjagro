@@ -136,7 +136,8 @@ CREATE TABLE batch_sales (
     payment_type TEXT NOT NULL,
     sale_date TEXT NOT NULL,
     app_trader_id INTEGER,
-    order_id INTEGER
+    order_id INTEGER,
+    sale_origin TEXT
 );
 CREATE UNIQUE INDEX uq_batch_sales_order_id
     ON batch_sales(order_id) WHERE order_id IS NOT NULL;
@@ -165,11 +166,20 @@ CREATE TABLE trader_ledger_entries (
     id INTEGER PRIMARY KEY,
     trader_id INTEGER NOT NULL,
     order_id INTEGER,
+    batch_sale_id INTEGER,
     type TEXT NOT NULL,
     amount REAL NOT NULL,
     payment_mode TEXT,
     screenshot_url TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE batch_sale_voids (
+    void_id INTEGER PRIMARY KEY,
+    sale_id INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    voided_by INTEGER NOT NULL,
+    voided_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    txn_group_id TEXT NOT NULL
 );
 CREATE TABLE trader_payments (
     payment_id INTEGER PRIMARY KEY,
@@ -832,6 +842,7 @@ CREATE TABLE trader_ledger_entries (
     id SERIAL PRIMARY KEY,
     trader_id INTEGER NOT NULL REFERENCES app_traders(id),
     order_id INTEGER,
+    batch_sale_id INTEGER,
     type ledger_entry_type NOT NULL,
     amount NUMERIC(18,2) NOT NULL,
     payment_mode payment_mode,

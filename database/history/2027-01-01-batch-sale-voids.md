@@ -14,17 +14,25 @@ Migration files:
   step, before code that writes those values.
 - `batch_sale_voids_schema_additions.sql` — creates `batch_sale_voids` (one row
   per sale, unique `sale_id`, nonblank reason check, actor FK, timestamp,
-  reversal transaction group) and adds `trader_ledger_entries.batch_sale_id`
-  with a restrictive FK and one-debit/one-reversal uniqueness per sale.
+  reversal transaction group), adds `trader_ledger_entries.batch_sale_id` with
+  a restrictive FK and one-debit/one-reversal uniqueness per sale, and adds the
+  nullable `batch_sales.sale_origin` marker (`DIRECT` / `ORDER`) for new sales.
   It verifies that issue 04 has already added `batch_sales.order_id`; it does
-  **not** duplicate or alter that column/constraint.
+  **not** duplicate or alter that column/constraint. Historical rows keep
+  `sale_origin = NULL` (no backfill) and are refused by the void endpoint until
+  reconciled.
 
 ## What a void does (single locked transaction)
 
-1. Locks the `batch_sales` row; a second void returns `409 Conflict`.
-2. Reads the issue-04 `batch_sales.order_id` link and locks/validates the
-   original `ledger_entries` rows referencing the sale: exactly one transaction
-   group, balanced, no negative/zero-sided ambiguity, totals equal `sale.value`.
+1. Acquires locks deterministically: owning batch (`FOR NO KEY UPDATE`), then
+   sale (`FOR NO KEY UPDATE`), then linked order (`FOR NO KEY UPDATE`), then
+   affected ledger accounts in ascending account id order (`FOR NO KEY UPDATE`),
+   then the batch closure summary last. A second void returns `409 Conflict`.
+2. Reads the issue-04 `batch_sales.order_id` link via the entity model and
+   validates the original pair of `ledger_entries` rows referencing the sale:
+   exactly one debit + one credit leg in one transaction group, distinct
+   accounts, both strictly positive, balanced, totals equal `sale.value`. Zero
+   value, incomplete, same-account or extra-leg journals fail closed.
 3. Appends a `batch_sale_voids` row with reason, JWT admin actor, timestamp and
    a new `txn_group_id`.
 4. Appends inverse `ledger_entries` using the **actual original account ids and
@@ -36,7 +44,10 @@ Migration files:
 5. Reverses the trader charge exactly once:
    - Linked `CONFIRMED` order: status becomes `REVERSED` (new enum value),
      with an `audit_log` row (`action = 'sale_voided'`). No trader-ledger
-     reversal is posted because order debits are derived from order status.
+     reversal row is posted; the app ledger derives the original order debit
+     from the order and appends a compensating `reversal` on the void's actual
+     `voided_at` date, so pre-void statements keep the debit and lifetime net
+     is zero.
    - Direct web app-trader receivable sale: finds the one manual
      `trader_ledger_entries` debit linked by `batch_sale_id`, validates amount
      and trader, and appends a `reversal` row linked to the same sale. The
@@ -81,10 +92,13 @@ there with reason, actor and timestamp.
 3. Run `batch_sale_voids_enum_additions.sql` on its own (autocommit). Do not
    combine enum `ADD VALUE` with statements that use the new values in the same
    transaction.
-4. Apply `batch_sale_voids_schema_additions.sql` (additive; no backfill).
+4. Apply `batch_sale_voids_schema_additions.sql` (additive; no backfill). New
+   sales are tagged `sale_origin` (`DIRECT` from the web form, `ORDER` from
+   supervisor close). Existing rows remain NULL.
 5. Deploy the integrated backend (03 + 04 + 05). Prefer a short write pause
    while applying steps 3–5 so no direct sale is created by the old backend
-   between the column deployment and the new backend that sets `batch_sale_id`.
+   between the column deployment and the new backend that sets `batch_sale_id`
+   / `sale_origin`.
 6. Deploy the admin frontend.
 
 Rollback: the schema is additive, but `REVERSED` orders and `reversal` trader
@@ -97,6 +111,37 @@ in place safely.
 
 The void endpoint fails closed (`409 Conflict`) and writes nothing for legacy
 or inconsistent cases. Reconcile explicitly before retrying:
+
+### 0. Pre-cutover unknown sales (origin NULL, order_id NULL)
+
+All `batch_sales` rows with `sale_origin IS NULL AND order_id IS NULL` are
+refused by the void endpoint, regardless of whether the current
+`app_traders.linked_trader_id` matches the historical sale. Current links can
+have drifted or been removed after a pre-04 supervisor sale, and a legacy
+manual debit may be only an unlinked candidate. Inspect and reconcile manually;
+never fuzzy-match or auto-link.
+
+```sql
+SELECT s.id AS sale_id, s.batch_id, s.trader_id, s.app_trader_id,
+       s.order_id, s.sale_origin, s.value, s.created_at,
+       o.order_id AS confirmed_order_candidate,
+       t.id AS unlinked_debit_candidate
+FROM batch_sales s
+LEFT JOIN app_traders a ON a.id = s.app_trader_id
+LEFT JOIN orders o
+       ON o.batch_id = s.batch_id
+      AND o.status = 'CONFIRMED'
+      AND o.total_amount = s.value
+LEFT JOIN trader_ledger_entries t
+       ON t.trader_id = s.app_trader_id
+      AND t.type = 'debit'
+      AND t.batch_sale_id IS NULL
+      AND t.amount = s.value
+WHERE s.order_id IS NULL
+  AND s.sale_origin IS NULL
+  AND NOT EXISTS (SELECT 1 FROM batch_sale_voids v WHERE v.sale_id = s.id)
+ORDER BY s.id;
+```
 
 ### 1. Legacy direct app-trader receivable sale with no linked manual debit
 
@@ -196,9 +241,18 @@ Pre-existing cached account-balance drift is not repaired by a void; compare
 
 ## Limitations
 
-- No historical backfill: pre-existing direct app sales without
-  `trader_ledger_entries.batch_sale_id` and pre-04 order sales without
-  `batch_sales.order_id` cannot be voided until reconciled.
+- No historical backfill: pre-existing sales with `sale_origin IS NULL` /
+  `order_id IS NULL`, direct app sales without
+  `trader_ledger_entries.batch_sale_id`, and pre-04 order sales without
+  `batch_sales.order_id` cannot be voided until reconciled. Explicit new direct
+  sales carry `sale_origin = 'DIRECT'`; explicit new supervisor sales carry
+  `sale_origin = 'ORDER'` plus `order_id`.
+- Re-closing a batch locks the owning batch row before reading sales; if a
+  batch has any sale history and every sale is voided, stored revenue becomes
+  zero rather than restoring the submitted payload value.
+- The app ledger keeps an order-related debit after `REVERSED` and displays a
+  compensating reversal on the actual void date, so historical statements do
+  not lose the original charge (lifetime net zero).
 - Void restores `batch_closure_summary.available_chicken_count` (the row the
   sale writer decremented). It does not change `batches.current_bird_count`,
   matching the existing sale write path.
@@ -213,3 +267,26 @@ Pre-existing cached account-balance drift is not repaired by a void; compare
   `REVERSED` order status and unknown `reversal` ledger entry type gracefully
   before/with deployment.
 - No live-database or production verification was run for this change.
+
+## Verification
+
+Offline suite (transactional tests skip unless a disposable test database URL
+is supplied):
+
+```bash
+cargo test --offline
+```
+
+Run the transactional void tests against an isolated PostgreSQL database whose
+name contains `test` (never the application database):
+
+```bash
+RJAGRO_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:55432/rjagro_test \
+  cargo test --offline batch_sales_void_tests -- --nocapture --test-threads=1
+```
+
+Covered transactionally: order/direct sale void, double-void rejection,
+payment preservation as credit, stock/revenue/gross-profit restoration,
+all-sales-voided closure revenue zero, rollback on a forced late failure,
+pre-void statement history with compensating reversal date, and pre-cutover
+link-drift/unlinked-debit candidates failing closed without mutation.
