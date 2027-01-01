@@ -39,8 +39,9 @@ const BatchClosureSummaryTable: React.FC<BatchClosureSummaryTableProps> = ({
     const [isModalOpen, setIsModalOpen] = useState(false);
     const [selectedBatchId, setSelectedBatchId] = useState<number | null>(null);
 
-    // Birds sold per batch (sum of recorded sales); fall back to the
-    // closure's available count when a batch has no sales recorded.
+    // Birds sold per batch (sum of active recorded sales). Never fall back to
+    // available_chicken_count: after all sales are voided that would report
+    // phantom sales.
     const soldByBatch = useMemo(() => {
         const map = new Map<number, number>();
         batchSales.forEach(s => {
@@ -132,7 +133,7 @@ const BatchClosureSummaryTable: React.FC<BatchClosureSummaryTableProps> = ({
                                         </td>
                                         <td className="px-4 py-4 whitespace-nowrap text-sm text-gray-900">{closure.initial_chicken_count.toLocaleString()}</td>
                                         <td className="px-4 py-4 whitespace-nowrap text-sm text-gray-900">
-                                            {(soldByBatch.get(closure.batch_id) ?? closure.available_chicken_count).toLocaleString()}
+                                            {(soldByBatch.get(closure.batch_id) ?? 0).toLocaleString()}
                                         </td>
                                         <td className="px-4 py-4 whitespace-nowrap text-sm text-gray-900 font-medium">₹{Number(closure.revenue).toLocaleString()}</td>
                                         <td className="px-4 py-4 whitespace-nowrap text-sm font-medium">

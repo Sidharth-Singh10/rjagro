@@ -103,13 +103,14 @@ export const SummaryTab: React.FC<SummaryTabProps> = ({
                     <h3 className="font-bold text-red-800 mb-4">Finalize Batch Closure</h3>
                     <div className="grid grid-cols-2 gap-4 mb-4">
                         <div>
-                            <label className="block text-xs font-medium text-gray-700 mb-1">Available Birds</label>
+                            <label className="block text-xs font-medium text-gray-700 mb-1">Live Stock (birds on hand)</label>
                             <input
                                 type="number"
-                                className="w-full p-2 border rounded text-gray-900"
+                                readOnly
+                                className="w-full p-2 border rounded text-gray-600 bg-gray-100"
                                 value={batchClosureData.available_chicken_count}
-                                onChange={e => setBatchClosureData({ ...batchClosureData, available_chicken_count: Number(e.target.value) })}
                             />
+                            <p className="mt-1 text-[11px] text-gray-500">Derived from the server bird ledger on close; not editable.</p>
                         </div>
                         <div>
                             <label className="block text-xs font-medium text-gray-700 mb-1">Total Revenue (₹)</label>

@@ -8,8 +8,10 @@ use sea_orm::DatabaseConnection;
 
 use crate::{
     auth::middleware::{require_roles_middleware, RequireRoles},
+    handlers::batch_sales::void_batch_sale,
     handlers::batch_requirements::{
-        approve_batch_requirement_handler, decline_batch_requirement_handler,
+        approve_batch_requirement_by_id_handler, approve_batch_requirement_handler,
+        decline_batch_requirement_handler,
     },
 };
 
@@ -22,6 +24,11 @@ pub fn admin() -> Router<DatabaseConnection> {
         .route(
             "/approve_batch_requirement",
             post(approve_batch_requirement_handler),
+        )
+        .route("/batch_sales/{id}/void", post(void_batch_sale))
+        .route(
+            "/approve_batch_requirement/{requirement_id}",
+            post(approve_batch_requirement_by_id_handler),
         )
         .layer(middleware::from_fn_with_state(
             RequireRoles::new(&[UserRole::Admin]),

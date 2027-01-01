@@ -12,6 +12,7 @@ members = [".", "entity"]
 
 [dev-dependencies]
 sea-orm = { version = "1.1.0", features = ["sqlx-sqlite", "runtime-tokio-rustls", "macros"] }
+tower = { version = "0.5", features = ["util"] }
 
 [dependencies]
 entity = {path = "entity"}
@@ -34,4 +35,5 @@ num-traits = "0.2.19"
 rust_decimal = "1"
 printpdf = { version = "0.8.2", features = ["ico","png"] }
 image = "0.24.7"
-
+sha2 = "0.10"
+hex = "0.4"

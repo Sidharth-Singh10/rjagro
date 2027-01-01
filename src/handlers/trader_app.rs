@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
 use crate::auth::trader_login::TraderPublic;
+use crate::handlers::order_transitions::{
+    ensure_order_status, lock_order_for_transition, update_order_conditionally, BatchTransitionLock,
+};
 use crate::models::{
     BatchDetailResponse, CreateOrderPayload, CreditSummary, LiveBatchResponse, OrderResponse,
     PaginatedOrderResponses, TimeslotInfo, TraderOrderQuery, TraderOrdersPageQuery,
@@ -16,8 +19,8 @@ use entity::{
     app_traders, audit_log, batches, farms, orders, timeslots, trader_ledger_entries, users,
 };
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 
 fn trader_id_from_sub(sub: &str) -> Result<i32, StatusCode> {
@@ -48,6 +51,7 @@ pub(crate) fn parse_order_status(raw: &str) -> Option<OrderStatus> {
         "CANCELLED_BY_TRADER" => Some(OrderStatus::CancelledByTrader),
         "REJECTED_BY_SUPERVISOR" => Some(OrderStatus::RejectedBySupervisor),
         "EXPIRED" => Some(OrderStatus::Expired),
+        "REVERSED" => Some(OrderStatus::Reversed),
         _ => None,
     }
 }
@@ -60,6 +64,7 @@ pub(crate) fn order_status_str(status: OrderStatus) -> String {
         OrderStatus::CancelledByTrader => "CANCELLED_BY_TRADER".to_string(),
         OrderStatus::RejectedBySupervisor => "REJECTED_BY_SUPERVISOR".to_string(),
         OrderStatus::Expired => "EXPIRED".to_string(),
+        OrderStatus::Reversed => "REVERSED".to_string(),
     }
 }
 
@@ -99,6 +104,20 @@ pub async fn credit_summary_handler(
         .fold(sea_orm::prelude::Decimal::ZERO, |acc, e| acc + e.amount);
 
     let dues = dues + manual_debits;
+
+    // Voids append a reversal row that cancels the linked manual debit while
+    // preserving both rows. Subtracting it here keeps the original debit
+    // visible in history and stops the voided sale from being billed.
+    let manual_reversals = trader_ledger_entries::Entity::find()
+        .filter(trader_ledger_entries::Column::TraderId.eq(trader_id))
+        .filter(trader_ledger_entries::Column::EntryType.eq(LedgerEntryType::Reversal))
+        .all(&db)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .into_iter()
+        .fold(sea_orm::prelude::Decimal::ZERO, |acc, e| acc + e.amount);
+
+    let dues = dues - manual_reversals;
 
     // Payments recorded on the per-trader ledger (trader_ledger_entries).
     // NOTE: the legacy `trader_payments` table references the old `traders`
@@ -425,38 +444,24 @@ pub async fn order_detail_handler(
     build_order_response(&db, order).await
 }
 
-/// POST /trader/orders/{id}/cancel
-pub async fn cancel_order_handler(
-    State(db): State<DatabaseConnection>,
-    Extension(sub): Extension<String>,
-    Path(order_id): Path<i32>,
-) -> Result<Json<OrderResponse>, StatusCode> {
-    let trader_id = trader_id_from_sub(&sub)?;
+async fn cancel_order_in_txn(
+    txn: &DatabaseTransaction,
+    order_id: i32,
+    trader_id: i32,
+) -> Result<orders::Model, StatusCode> {
+    // Ownership is part of the locked lookup so another trader's order cannot
+    // be cancelled and remains indistinguishable from not found.
+    let locked =
+        lock_order_for_transition(txn, order_id, Some(trader_id), BatchTransitionLock::Shared)
+            .await?;
+    ensure_order_status(&locked.order, &[OrderStatus::Pending])?;
 
-    let order = orders::Entity::find()
-        .filter(orders::Column::OrderId.eq(order_id))
-        .filter(orders::Column::TraderId.eq(trader_id))
-        .one(&db)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-
-    if order.status != OrderStatus::Pending {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-
-    let txn = db
-        .begin()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let mut active: orders::ActiveModel = order.into();
-    active.status = Set(OrderStatus::CancelledByTrader);
-    active.cancelled_at = Set(Some(Utc::now().into()));
-    let updated = active
-        .update(&txn)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let changes = orders::ActiveModel {
+        status: Set(OrderStatus::CancelledByTrader),
+        cancelled_at: Set(Some(Utc::now().into())),
+        ..Default::default()
+    };
+    let updated = update_order_conditionally(txn, order_id, OrderStatus::Pending, changes).await?;
 
     let audit = audit_log::ActiveModel {
         order_id: Set(order_id),
@@ -469,9 +474,33 @@ pub async fn cancel_order_handler(
         ..Default::default()
     };
     audit
-        .insert(&txn)
+        .insert(txn)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    Ok(updated)
+}
+
+/// POST /trader/orders/{id}/cancel
+pub async fn cancel_order_handler(
+    State(db): State<DatabaseConnection>,
+    Extension(sub): Extension<String>,
+    Path(order_id): Path<i32>,
+) -> Result<Json<OrderResponse>, StatusCode> {
+    let trader_id = trader_id_from_sub(&sub)?;
+
+    let txn = db
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let updated = match cancel_order_in_txn(&txn, order_id, trader_id).await {
+        Ok(order) => order,
+        Err(status) => {
+            let _ = txn.rollback().await;
+            return Err(status);
+        }
+    };
 
     txn.commit()
         .await
@@ -658,4 +687,21 @@ pub(crate) async fn build_order_responses(
         .collect();
 
     Ok(out)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reversed_order_status_round_trips_and_serializes() {
+        let status = parse_order_status("REVERSED").expect("REVERSED is accepted");
+        assert_eq!(status, OrderStatus::Reversed);
+        assert_eq!(order_status_str(OrderStatus::Reversed), "REVERSED");
+        assert_eq!(
+            serde_json::to_string(&OrderStatus::Reversed).unwrap(),
+            r#""Reversed""#
+        );
+    }
 }
