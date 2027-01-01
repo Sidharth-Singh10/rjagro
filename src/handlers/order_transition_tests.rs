@@ -163,7 +163,7 @@ async fn ensure_reference_rows(db: &DatabaseConnection) {
         "INSERT INTO ledger_accounts (account_id, name, account_type, current_balance) VALUES \
          (101, 'Cash', 'asset', 0), \
          (108, 'Bird Sales Revenue', 'revenue', 0), \
-         (110, 'Receivables', 'asset', 0) \
+         (110, 'Receivables', 'asset', 0), (113,'Customer Advances','liability',0) \
          ON CONFLICT (account_id) DO NOTHING",
         vec![],
     )
@@ -432,13 +432,10 @@ where
     )
 }
 
-/// Hold a ledger account row with a no-op atomic balance update (FOR NO KEY
-/// UPDATE, compatible with the KEY SHARE locks that journal inserts take) so
-/// both postings can insert ledger entries and then contend on the balance
-/// update before the blocker is released. Times out on any lock-order cycle.
-async fn run_blocked_on_account<F1, F2, T1, T2>(
+/// Hold the common app-trader lock so both writers contend before allocation.
+async fn run_blocked_on_trader<F1, F2, T1, T2>(
     db: &DatabaseConnection,
-    account_id: i32,
+    trader_id: i32,
     first: F1,
     second: F2,
 ) -> (T1, T2)
@@ -452,12 +449,12 @@ where
     let result = blocker
         .execute(Statement::from_sql_and_values(
             DbBackend::Postgres,
-            "UPDATE ledger_accounts SET current_balance = current_balance WHERE account_id = $1",
-            vec![account_id.into()],
+            "UPDATE app_traders SET name=name WHERE id = $1",
+            vec![trader_id.into()],
         ))
         .await
-        .expect("lock account");
-    assert_eq!(result.rows_affected(), 1, "account exists");
+        .expect("lock trader");
+    assert_eq!(result.rows_affected(), 1, "trader exists");
 
     let first_handle = tokio::spawn(first);
     let second_handle = tokio::spawn(second);
@@ -1555,11 +1552,10 @@ async fn concurrent_close_and_collection_keep_receivable_lock_order() {
     let trader_id = fixture.app_trader_id;
     let legacy_trader_id = fixture.legacy_trader_id;
 
-    // Close posts Dr 110 / Cr 108; collection posts Dr 101 / Cr 110. Both apply
-    // atomic balance updates in ascending account-id order, sharing account 110.
-    let (close_result, payment_result) = run_blocked_on_account(
+    let baseline_advance = account_balance(&db, 113).await;
+    let (close_result, payment_result) = run_blocked_on_trader(
         &db,
-        110,
+        trader_id,
         async move {
             close_order_handler(
                 State(db1),
@@ -1659,8 +1655,9 @@ async fn concurrent_close_and_collection_keep_receivable_lock_order() {
         .any(|e| e.account_id == 101 && e.debit == Some(dec("50.00"))));
     assert!(collection_entries
         .iter()
-        .any(|e| e.account_id == 110 && e.credit == Some(dec("50.00"))));
+        .any(|e| matches!(e.account_id, 110 | 113) && e.credit == Some(dec("50.00"))));
 
+    assert_eq!(account_balance(&db, 113).await, baseline_advance);
     assert_eq!(
         account_balance(&db, 101).await - baseline_cash,
         dec("50.00")

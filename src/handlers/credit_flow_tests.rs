@@ -244,6 +244,7 @@ async fn seed_base(db: &DatabaseConnection) {
     let sql = r#"
         INSERT INTO ledger_accounts (account_id, name, account_type, current_balance, created_at) VALUES
             (101, 'Cash', 'asset', 1000.00, '2027-01-01T00:00:00+00:00'),
+            (113, 'Customer Advances', 'liability', 0, '2027-01-01T00:00:00+00:00'),
             (110, 'Receivable', 'asset', 500.00, '2027-01-01T00:00:00+00:00'),
             (108, 'Sales', 'revenue', 2000.00, '2027-01-01T00:00:00+00:00');
         INSERT INTO users (user_id, name, email, password, phone, role, created_at) VALUES
@@ -675,6 +676,9 @@ async fn app_payments_allow_partial_and_full_collections_with_one_pooled_journal
     let db = test_db().await;
     seed_base(&db).await;
 
+    db.execute_unprepared("UPDATE orders SET status='CONFIRMED', total_amount=500")
+        .await
+        .unwrap();
     let first = create_trader_payment_handler(
         State(db.clone()),
         Path(1),
@@ -793,7 +797,8 @@ async fn app_payments_allow_partial_and_full_collections_with_one_pooled_journal
     .0;
     assert_eq!(rounded.amount, dec("10.01"));
     assert_eq!(balance(&db, 101).await, dec("1510.01"));
-    assert_eq!(balance(&db, 110).await, dec("-10.01"));
+    assert_eq!(balance(&db, 110).await, Decimal::ZERO);
+    assert_eq!(balance(&db, 113).await, dec("10.01"));
 }
 
 #[tokio::test]
@@ -1044,6 +1049,7 @@ async fn close_and_weigh_reject_measurements_with_more_than_two_meaningful_decim
 }
 
 const PG_SCHEMA: &str = r#"
+CREATE TABLE orders(trader_id int,status text,total_amount numeric);
 CREATE TYPE ledger_account_type AS ENUM ('asset', 'liability', 'equity', 'revenue', 'expense');
 CREATE TYPE ledger_entry_type AS ENUM ('debit', 'payment');
 CREATE TYPE payment_mode AS ENUM ('cash', 'bank');
@@ -1294,12 +1300,14 @@ async fn concurrent_app_payments_sharing_accounts_with_fk_do_not_deadlock_or_los
     let seed = r#"
         INSERT INTO ledger_accounts (account_id, name, account_type, current_balance) VALUES
             (101, 'Cash', 'asset', 1000.00),
+            (113, 'Customer Advances', 'liability', 0),
             (110, 'Receivable', 'asset', 500.00),
             (108, 'Sales', 'revenue', 2000.00);
         INSERT INTO traders (trader_id, name, phone_number, address, bank_account_no, bank_name, ifsc_code) VALUES
             (10, 'Legacy Trader', '9999999999', 'Addr', '123', 'Bank', 'IFSC');
         INSERT INTO app_traders (id, email, name, phone, credit_limit, credit_terms_days, password_hash, linked_trader_id) VALUES
             (1, 'trader1@test.local', 'App Trader', '8888888888', 50000.00, 7, 'hash', 10);
+        INSERT INTO orders VALUES (1,'CONFIRMED',19);
         SELECT setval(pg_get_serial_sequence('traders', 'trader_id'), 100);
         SELECT setval(pg_get_serial_sequence('app_traders', 'id'), 100);
     "#;
@@ -1351,7 +1359,8 @@ async fn concurrent_app_payments_sharing_accounts_with_fk_do_not_deadlock_or_los
     }
 
     assert_eq!(balance(&db, 101).await, dec("1040.00"));
-    assert_eq!(balance(&db, 110).await, dec("460.00"));
+    assert_eq!(balance(&db, 110).await, dec("481.00"));
+    assert_eq!(balance(&db, 113).await, dec("21.00"));
     assert_eq!(
         trader_ledger_entries::Entity::find()
             .all(&db)
@@ -1387,4 +1396,171 @@ async fn concurrent_app_payments_sharing_accounts_with_fk_do_not_deadlock_or_los
         .await;
     let _ = admin.close().await;
     drop(temp_pg);
+}
+
+#[tokio::test]
+async fn advance_split_top_up_and_supervisor_consumption() {
+    let db = test_db().await;
+    seed_base(&db).await;
+    db.execute_unprepared(
+        "INSERT INTO trader_ledger_entries (trader_id,type,amount) VALUES (1,'debit',10000)",
+    )
+    .await
+    .unwrap();
+    db.execute_unprepared("UPDATE ledger_accounts SET current_balance=10000 WHERE account_id=110")
+        .await
+        .unwrap();
+    for (amount, expected) in [("12000", "2000"), ("500", "2500")] {
+        let _ = create_trader_payment_handler(
+            State(db.clone()),
+            Path(1),
+            Extension("5".into()),
+            Extension(UserRole::Supervisor),
+            axum::Json(CreateTraderPaymentPayload {
+                amount: dec(amount),
+                payment_mode: "bank".into(),
+                screenshot_url: None,
+                idempotency_key: Some(uuid::Uuid::new_v4().to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(balance(&db, 110).await, Decimal::ZERO);
+        if amount == "12000" {
+            let journal = ledger_entries::Entity::find().all(&db).await.unwrap();
+            assert_eq!(journal.len(), 3);
+            assert!(journal
+                .iter()
+                .all(|leg| leg.txn_group_id == journal[0].txn_group_id));
+            assert!(journal
+                .iter()
+                .any(|leg| leg.account_id == 101 && leg.debit == Some(dec("12000"))));
+            assert!(journal
+                .iter()
+                .any(|leg| leg.account_id == 110 && leg.credit == Some(dec("10000"))));
+            assert!(journal
+                .iter()
+                .any(|leg| leg.account_id == 113 && leg.credit == Some(dec("2000"))));
+        }
+        assert_eq!(balance(&db, 113).await, dec(expected));
+        let trader = app_traders::Entity::find_by_id(1)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let summary = super::trader_app::credit_summary(&db, &trader)
+            .await
+            .unwrap();
+        assert_eq!(summary.remaining_credit, Some(dec("50000") + dec(expected)));
+    }
+    let _ = close_order_handler(
+        State(db.clone()),
+        Path(1),
+        Extension("5".into()),
+        Extension(UserRole::Supervisor),
+        axum::Json(CloseOrderPayload {
+            expected_weight: Some(dec("100")),
+            expected_birds: Some(10),
+            correction_reason: None,
+            actual_weight: dec("100"),
+            actual_birds: 10,
+            entry_rate: dec("55"),
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(balance(&db, 110).await, dec("3000"));
+    assert_eq!(balance(&db, 113).await, Decimal::ZERO);
+}
+
+#[tokio::test]
+async fn misconfigured_advance_account_rolls_back_and_allows_same_key_retry() {
+    let db = test_db().await;
+    seed_base(&db).await;
+    db.execute_unprepared("UPDATE ledger_accounts SET account_type='asset' WHERE account_id=113")
+        .await
+        .unwrap();
+    let key = uuid::Uuid::new_v4().to_string();
+    let pay = || {
+        create_trader_payment_handler(
+            State(db.clone()),
+            Path(1),
+            Extension("5".into()),
+            Extension(UserRole::Supervisor),
+            axum::Json(CreateTraderPaymentPayload {
+                amount: dec("100"),
+                payment_mode: "cash".into(),
+                screenshot_url: None,
+                idempotency_key: Some(key.clone()),
+            }),
+        )
+    };
+    assert!(matches!(
+        pay().await,
+        Err(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+    ));
+    assert_eq!(balance(&db, 101).await, dec("1000"));
+    assert!(ledger_entries::Entity::find()
+        .all(&db)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(trader_payments::Entity::find()
+        .all(&db)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(trader_ledger_entries::Entity::find()
+        .all(&db)
+        .await
+        .unwrap()
+        .is_empty());
+    db.execute_unprepared(
+        "UPDATE ledger_accounts SET account_type='liability' WHERE account_id=113",
+    )
+    .await
+    .unwrap();
+    let id = pay().await.unwrap().0.id;
+    assert_eq!(pay().await.unwrap().0.id, id);
+    assert_eq!(balance(&db, 113).await, dec("100"));
+    assert_eq!(balance(&db, 101).await, dec("1100"));
+}
+
+#[tokio::test]
+async fn unreconciled_opening_advance_cannot_overdraw_the_liability() {
+    let db = test_db().await;
+    seed_base(&db).await;
+    db.execute_unprepared(
+        "INSERT INTO trader_ledger_entries (trader_id,type,amount) VALUES (1,'payment',500)",
+    )
+    .await
+    .unwrap();
+    let result = close_order_handler(
+        State(db.clone()),
+        Path(1),
+        Extension("5".into()),
+        Extension(UserRole::Supervisor),
+        axum::Json(CloseOrderPayload {
+            expected_weight: Some(dec("100")),
+            expected_birds: Some(10),
+            correction_reason: None,
+            actual_weight: dec("100"),
+            actual_birds: 10,
+            entry_rate: dec("50"),
+        }),
+    )
+    .await;
+    assert!(result.is_err());
+    assert_eq!(balance(&db, 113).await, Decimal::ZERO);
+    assert_eq!(balance(&db, 110).await, dec("500"));
+    assert!(batch_sales::Entity::find()
+        .all(&db)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(ledger_entries::Entity::find()
+        .all(&db)
+        .await
+        .unwrap()
+        .is_empty());
 }

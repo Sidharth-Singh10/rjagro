@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crate::consts::round_money;
 use chrono::{NaiveDate, Utc};
 use entity::sea_orm_active_enums::{LedgerEntryType, OrderStatus, PaymentMode, UserRole};
-use entity::{app_traders, orders, trader_ledger_entries, traders};
+use entity::{orders, trader_ledger_entries, traders};
 use sea_orm::prelude::Decimal;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
@@ -171,11 +171,8 @@ async fn post_app_ledger_payment(
     mode: PaymentMode,
     mode_text: &str,
 ) -> Result<LedgerEntryView, StatusCode> {
-    let app_trader = app_traders::Entity::find_by_id(trader_id)
-        .one(txn)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
+    let (app_trader, balance) = super::credit_limit::locked_balance(txn, trader_id).await?;
+    let advance = amount - amount.min(balance.max(Decimal::ZERO));
 
     let legacy_trader_id = app_trader.linked_trader_id.ok_or(StatusCode::BAD_REQUEST)?;
     if traders::Entity::find_by_id(legacy_trader_id)
@@ -226,6 +223,7 @@ async fn post_app_ledger_payment(
         txn_group_id,
         Some(receipt_link),
         actor_id,
+        advance,
     )
     .await?;
 

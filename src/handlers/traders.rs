@@ -84,6 +84,7 @@ pub async fn create_trader_payment(
             txn_group_id,
             payload.reference_number.clone(),
             actor_id,
+            sea_orm::prelude::Decimal::ZERO,
         )
         .await?;
         Ok::<_, StatusCode>(payment)
@@ -135,8 +136,8 @@ pub(crate) async fn insert_trader_payment_record<C: TransactionTrait + sea_orm::
         .map_err(internal_error("insert trader payment"))
 }
 
-/// Post one balanced collection journal (Dr pooled 101 / Cr receivable 110) and
-/// update both account balances. Cash and bank both use the existing pooled 101
+/// Post a collection (Dr pooled 101 / Cr receivable 110 and/or advances 113).
+/// Update all affected accounts. Cash and bank both use the existing pooled 101
 /// account; the channel is preserved on the receipt rows.
 pub(crate) async fn post_trader_payment_journal<C: TransactionTrait + sea_orm::ConnectionTrait>(
     txn: &C,
@@ -147,28 +148,38 @@ pub(crate) async fn post_trader_payment_journal<C: TransactionTrait + sea_orm::C
     txn_group_id: Uuid,
     reference_number: Option<String>,
     created_by: i32,
+    advance: sea_orm::prelude::Decimal,
 ) -> Result<(), StatusCode> {
-    let receivable_account_id = RECEIVABLE_ACCOUNT_ID;
+    use crate::consts::CUSTOMER_ADVANCES_ACCOUNT_ID;
     let cash_account_id = CASH_ACCOUNT_ID;
+    let mut changes = vec![(cash_account_id, amount, true)];
+    for (account, credit, label) in [
+        (RECEIVABLE_ACCOUNT_ID, amount - advance, "Received"),
+        (CUSTOMER_ADVANCES_ACCOUNT_ID, advance, "Advance"),
+    ] {
+        if credit.is_zero() {
+            continue;
+        }
+        changes.push((account, credit, false));
+        let receipt_credit = ledger_entries::ActiveModel {
+            account_id: Set(account),
+            debit: Set(None),
+            credit: Set(Some(credit)),
+            txn_date: Set(payment_date),
+            reference_table: Set(Some("trader_payments".into())),
+            reference_id: Set(Some(payment_id)),
+            narration: Set(Some(format!("{label} from Trader #{}", trader_id))),
+            txn_group_id: Set(txn_group_id),
+            created_at: Set(Utc::now().into()),
+            created_by: Set(Some(created_by)),
+            ..Default::default()
+        };
 
-    let receivable_entry = ledger_entries::ActiveModel {
-        account_id: Set(receivable_account_id),
-        debit: Set(None),
-        credit: Set(Some(amount)),
-        txn_date: Set(payment_date),
-        reference_table: Set(Some("trader_payments".into())),
-        reference_id: Set(Some(payment_id)),
-        narration: Set(Some(format!("Received from Trader #{}", trader_id))),
-        txn_group_id: Set(txn_group_id),
-        created_at: Set(Utc::now().into()),
-        created_by: Set(Some(created_by)),
-        ..Default::default()
-    };
-
-    receivable_entry
-        .insert(txn)
-        .await
-        .map_err(internal_error("insert ledger receivable"))?;
+        receipt_credit
+            .insert(txn)
+            .await
+            .map_err(internal_error("insert receipt credit"))?;
+    }
 
     let cash_entry = ledger_entries::ActiveModel {
         account_id: Set(cash_account_id),
@@ -189,17 +200,7 @@ pub(crate) async fn post_trader_payment_journal<C: TransactionTrait + sea_orm::C
         .await
         .map_err(internal_error("insert ledger credit"))?;
 
-    // Crediting receivable decreases the asset; debiting pooled cash increases it.
-    // Apply in ascending account id order (101 then 110) to avoid lock cycles.
-    update_account_balances(
-        txn,
-        vec![
-            (cash_account_id, amount, true),
-            (receivable_account_id, amount, false),
-        ],
-    )
-    .await?;
-
+    update_account_balances(txn, changes).await?;
     Ok(())
 }
 

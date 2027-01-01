@@ -591,7 +591,8 @@ pub async fn refresh_metrics_range(
         let inventory_value = balance_at(FEED_INVENTORY_ACCOUNT_ID, period.end)
             + balance_at(MEDICINE_INVENTORY_ACCOUNT_ID, period.end)
             + balance_at(CHICKS_INVENTORY_ACCOUNT_ID, period.end);
-        let working_capital = cash_balance + inventory_value + receivables - payables;
+        let advances = balance_at(crate::consts::CUSTOMER_ADVANCES_ACCOUNT_ID, period.end);
+        let working_capital = cash_balance + inventory_value + receivables - payables - advances;
         let outstanding_loans = balance_at(LOAN_ACCOUNT_ID, period.end);
 
         let feed_consumed_kg = feed_by_period

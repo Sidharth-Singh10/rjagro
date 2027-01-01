@@ -148,15 +148,23 @@ const AppTradersModule: React.FC = () => {
 
     const { data: ledger, isLoading: ledgerLoading } = useQuery<TraderLedgerView>({
         queryKey: ledgerQueryKey,
-        queryFn: () => {
+        queryFn: async () => {
             if (!selected) return Promise.reject(new Error("No trader selected"));
-            if (filtered) return fetchAppTraderStatement(selected.id, from || undefined, to || undefined);
+            if (filtered) {
+                const statement = await fetchAppTraderStatement(selected.id, from || undefined, to || undefined);
+                // Older APIs return only period totals. Never treat those as current dues.
+                if (statement.current_balance != null) return statement;
+                const current = await fetchAppTraderLedger(selected.id);
+                return { ...current, entries: statement.entries };
+            }
             return fetchAppTraderLedger(selected.id);
         },
         enabled: !!selected,
         staleTime: 30 * 1000,
     });
 
+    const current = ledger?.current_balance ?? ledger?.balance;
+    const balance = current == null || !String(current).trim() ? NaN : Number(current);
     const resetPayment = () => {
         setAmount("");
         setMode("cash");
@@ -228,6 +236,7 @@ const AppTradersModule: React.FC = () => {
                 releasePaymentIntent(scope, idempotencyKey);
                 refreshPendingState();
                 queryClient.invalidateQueries({ queryKey: ['app-trader-ledger', selected.id] });
+                queryClient.invalidateQueries({ queryKey: ['sale-credit', selected.id] });
                 setShowPayment(false);
                 resetPayment();
                 setActionSuccess(`Payment of ₹${fmtMoney(String(amt))} recorded for ${selected.name}`);
@@ -354,14 +363,11 @@ const AppTradersModule: React.FC = () => {
                         </div>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                        <SummaryCard label="Total Dues (Debits)" value={fmtMoneyOrUnavailable(ledger?.total_debits)} tone="debit" />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
+                        <SummaryCard label="Net Debits" value={fmtMoneyOrUnavailable(ledger?.total_debits)} tone="debit" />
                         <SummaryCard label="Total Payments" value={fmtMoneyOrUnavailable(ledger?.total_payments)} tone="payment" />
-                        <SummaryCard
-                            label="Balance Outstanding (Current)"
-                            value={fmtMoneyOrUnavailable(ledger?.current_balance ?? ledger?.balance)}
-                            tone="balance"
-                        />
+                        <SummaryCard label="Outstanding (Current)" value={fmtMoneyOrUnavailable(String(Math.max(balance, 0)))} tone="balance" />
+                        <SummaryCard label="Advance (Current)" value={fmtMoneyOrUnavailable(String(Math.max(-balance, 0)))} tone="payment" />
                     </div>
 
                     {filtered && ledger && (
@@ -387,7 +393,7 @@ const AppTradersModule: React.FC = () => {
                                 />
                             </div>
                             <p className="text-xs text-gray-500">
-                                Only transactions in the selected dates are listed below. Balance Outstanding (Current) includes complete ledger history, while opening, movement, and closing describe the selected period.
+                                Outstanding and advance include all transactions. Opening balance, movement, closing balance and the entries below cover the selected dates.
                             </p>
                         </div>
                     )}
@@ -541,6 +547,7 @@ const AppTradersModule: React.FC = () => {
                                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                                     <div>
                                         <label className="block text-sm font-medium text-gray-700 mb-1.5">Amount (₹)</label>
+                                        <p className="text-xs text-gray-600 mb-2">Payments clear dues first. Any excess becomes an advance for future sales.</p>
                                         <input
                                             type="number"
                                             min="0"
