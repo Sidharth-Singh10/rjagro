@@ -14,7 +14,7 @@ use axum::{
 };
 
 /// Admin/Accountant/Supervisor may view any trader; a Trader may only access their own ledger.
-fn authorize(role: &UserRole, sub: &str, trader_id: i32) -> Result<(), StatusCode> {
+fn authorize_ledger_read(role: &UserRole, sub: &str, trader_id: i32) -> Result<(), StatusCode> {
     match role {
         UserRole::Admin | UserRole::Accountant | UserRole::Supervisor => Ok(()),
         UserRole::Trader => {
@@ -25,6 +25,15 @@ fn authorize(role: &UserRole, sub: &str, trader_id: i32) -> Result<(), StatusCod
                 Err(StatusCode::FORBIDDEN)
             }
         }
+    }
+}
+
+/// Only staff may record/finalize trader payments; Traders cannot write to the ledger,
+/// not even for their own trader account.
+fn authorize_payment_write(role: &UserRole) -> Result<(), StatusCode> {
+    match role {
+        UserRole::Admin | UserRole::Accountant | UserRole::Supervisor => Ok(()),
+        UserRole::Trader => Err(StatusCode::FORBIDDEN),
     }
 }
 
@@ -47,7 +56,7 @@ pub async fn trader_ledger_handler(
     Extension(sub): Extension<String>,
     Extension(role): Extension<UserRole>,
 ) -> Result<Json<TraderLedgerResponse>, StatusCode> {
-    authorize(&role, &sub, trader_id)?;
+    authorize_ledger_read(&role, &sub, trader_id)?;
     Ok(Json(build_ledger(&db, trader_id, None, None).await?))
 }
 
@@ -59,7 +68,7 @@ pub async fn trader_statement_handler(
     Extension(sub): Extension<String>,
     Extension(role): Extension<UserRole>,
 ) -> Result<Json<TraderLedgerResponse>, StatusCode> {
-    authorize(&role, &sub, trader_id)?;
+    authorize_ledger_read(&role, &sub, trader_id)?;
     Ok(Json(
         build_ledger(&db, trader_id, params.from, params.to).await?,
     ))
@@ -69,11 +78,11 @@ pub async fn trader_statement_handler(
 pub async fn create_trader_payment_handler(
     State(db): State<DatabaseConnection>,
     Path(trader_id): Path<i32>,
-    Extension(sub): Extension<String>,
     Extension(role): Extension<UserRole>,
     Json(payload): Json<CreateTraderPaymentPayload>,
 ) -> Result<Json<LedgerEntryView>, StatusCode> {
-    authorize(&role, &sub, trader_id)?;
+    // Deny forbidden writes before any database access.
+    authorize_payment_write(&role)?;
 
     let trader_exists = app_traders::Entity::find_by_id(trader_id)
         .one(&db)
@@ -225,4 +234,81 @@ async fn build_ledger(
         balance: total_debits - total_payments,
         entries,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sea_orm::{ConnectOptions, Database};
+    use std::time::Duration;
+
+    async fn unreachable_lazy_db() -> DatabaseConnection {
+        let mut opt = ConnectOptions::new("postgres://test:test@127.0.0.1:1/test");
+        opt.connect_lazy(true)
+            .max_connections(1)
+            .connect_timeout(Duration::from_millis(50))
+            .acquire_timeout(Duration::from_millis(50));
+        Database::connect(opt).await.expect("lazy connection")
+    }
+
+    fn payment_payload() -> CreateTraderPaymentPayload {
+        CreateTraderPaymentPayload {
+            amount: Decimal::from(100),
+            payment_mode: "cash".to_string(),
+            screenshot_url: None,
+        }
+    }
+
+    #[test]
+    fn trader_cannot_finalize_payments_but_staff_can() {
+        assert_eq!(
+            authorize_payment_write(&UserRole::Trader),
+            Err(StatusCode::FORBIDDEN)
+        );
+        for role in [UserRole::Admin, UserRole::Accountant, UserRole::Supervisor] {
+            assert_eq!(authorize_payment_write(&role), Ok(()));
+        }
+    }
+
+    #[test]
+    fn ledger_reads_preserve_own_trader_and_staff_access() {
+        for role in [UserRole::Admin, UserRole::Accountant, UserRole::Supervisor] {
+            assert_eq!(authorize_ledger_read(&role, "999", 7), Ok(()));
+        }
+        assert_eq!(authorize_ledger_read(&UserRole::Trader, "7", 7), Ok(()));
+        assert_eq!(
+            authorize_ledger_read(&UserRole::Trader, "7", 8),
+            Err(StatusCode::FORBIDDEN)
+        );
+    }
+
+    #[tokio::test]
+    async fn trader_payment_is_forbidden_before_database_access() {
+        let db = unreachable_lazy_db().await;
+        // Use the Trader's own trader_id: own-ledger reads must not grant write access.
+        let result = create_trader_payment_handler(
+            State(db),
+            Path(7),
+            Extension(UserRole::Trader),
+            Json(payment_payload()),
+        )
+        .await;
+        assert_eq!(result.map(|_| ()), Err(StatusCode::FORBIDDEN));
+    }
+
+    #[tokio::test]
+    async fn staff_payments_pass_authorization_and_reach_database() {
+        for role in [UserRole::Admin, UserRole::Accountant, UserRole::Supervisor] {
+            let db = unreachable_lazy_db().await;
+            let result = create_trader_payment_handler(
+                State(db),
+                Path(7),
+                Extension(role),
+                Json(payment_payload()),
+            )
+            .await;
+            // Authorization passes; the unreachable DB then fails the existence lookup.
+            assert_eq!(result.map(|_| ()), Err(StatusCode::INTERNAL_SERVER_ERROR));
+        }
+    }
 }
