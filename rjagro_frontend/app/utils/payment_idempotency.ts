@@ -321,3 +321,27 @@ export function paymentFailureKeepsPendingIntent(error: unknown): boolean {
   const status = errorStatus(error);
   return status === 401 || status === 403 || status === 409;
 }
+
+// Hold the lock through the response: queueing a second submit until after
+// success would let it allocate a fresh key for the same click in another tab.
+export async function withPaymentLock(
+  scope: PaymentIntentScope,
+  action: () => Promise<void>,
+  report: (message: string) => void
+): Promise<void> {
+  if (!globalThis.navigator?.locks) {
+    report("Payment locking is unavailable. Use a supported secure browser before recording payments.");
+    return;
+  }
+  try {
+    await navigator.locks.request(scopeStorageKey(scope), { ifAvailable: true }, async lock => {
+      if (!lock) {
+        report("A payment is already in progress for this trader. Check the ledger before trying again.");
+        return;
+      }
+      await action();
+    });
+  } catch {
+    report("Payment processing was interrupted. Check the ledger before trying again.");
+  }
+}

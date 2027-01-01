@@ -11,6 +11,7 @@ import {
   paymentPayloadFingerprint,
   releasePaymentIntent,
   reservePaymentIntent,
+  withPaymentLock,
 } from "./payment_idempotency.ts";
 
 class MemoryStorage {
@@ -267,4 +268,33 @@ test("scope requires an authenticated actor and isolates actor/endpoint/trader",
     new Set([a.idempotencyKey, otherActor.idempotencyKey, otherEndpoint.idempotencyKey, otherTrader.idempotencyKey]).size,
     4
   );
+});
+
+test("overlapping tabs cannot initiate a second payment or discard the first", async () => {
+  installStorage(new MemoryStorage());
+  const previous = Object.getOwnPropertyDescriptor(navigator, "locks");
+  const held = new Set();
+  Object.defineProperty(navigator, "locks", {configurable: true, value: {
+    async request(name, options, run) {
+      assert.equal(options.ifAvailable, true);
+      if (held.has(name)) return run(null);
+      held.add(name);
+      try { return await run({name}); } finally { held.delete(name); }
+    }
+  }});
+  try {
+    const errors = [];
+    let sends = 0;
+    const submit = () => withPaymentLock(scope(), async () => {
+      assert.equal(reservePaymentIntent(scope(), fingerprintA).status, "reserved");
+      sends++;
+      await Promise.resolve();
+    }, message => errors.push(message));
+    await Promise.all([submit(), submit()]);
+    assert.equal(sends, 1);
+    assert.match(errors[0], /already in progress/);
+  } finally {
+    if (previous) Object.defineProperty(navigator, "locks", previous);
+    else delete navigator.locks;
+  }
 });

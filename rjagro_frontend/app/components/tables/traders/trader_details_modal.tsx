@@ -18,6 +18,7 @@ import {
     paymentPayloadFingerprint,
     releasePaymentIntent,
     reservePaymentIntent,
+    withPaymentLock,
     type PaymentIntentStorageStatus,
     type PendingPaymentIntent,
 } from '@/app/utils/payment_idempotency';
@@ -269,57 +270,59 @@ const PaymentForm = ({ traderId, onSuccess, onCancel }: {
             notes: formData.notes,
         };
         const fingerprint = paymentPayloadFingerprint(payloadBase);
-        const reservation = reservePaymentIntent(scope, fingerprint);
-        if (reservation.status === "missing_actor") {
-            toast.error("Sign in again to record a payment");
-            return;
-        }
-        if (reservation.status === "storage_error") {
-            setStorageStatus(reservation.reason);
-            setPendingIntents([]);
-            toast.error(
-                reservation.reason === "corrupt"
-                    ? "Saved payment progress is corrupted. No payment was sent; repair browser storage before trying again."
-                    : "Browser storage is unavailable, so payment progress cannot be kept safely. No payment was sent."
-            );
-            return;
-        }
-        if (reservation.status === "pending_resolution_required") {
-            setPendingIntents(reservation.pending);
-            toast.error("Resolve the pending payment attempt below before recording a changed or new payment.");
-            return;
-        }
-        const idempotencyKey = reservation.idempotencyKey;
-        refreshPendingState();
-        setLoading(true);
-        try {
-            await handleAddTraderPayment({
-                ...payloadBase,
-                created_by: actorId,
-                idempotency_key: idempotencyKey,
-            });
-            releasePaymentIntent(scope, idempotencyKey);
+        await withPaymentLock(scope, async () => {
+            const reservation = reservePaymentIntent(scope, fingerprint);
+            if (reservation.status === "missing_actor") {
+                toast.error("Sign in again to record a payment");
+                return;
+            }
+            if (reservation.status === "storage_error") {
+                setStorageStatus(reservation.reason);
+                setPendingIntents([]);
+                toast.error(
+                    reservation.reason === "corrupt"
+                        ? "Saved payment progress is corrupted. No payment was sent; repair browser storage before trying again."
+                        : "Browser storage is unavailable, so payment progress cannot be kept safely. No payment was sent."
+                );
+                return;
+            }
+            if (reservation.status === "pending_resolution_required") {
+                setPendingIntents(reservation.pending);
+                toast.error("Resolve the pending payment attempt below before recording a changed or new payment.");
+                return;
+            }
+            const idempotencyKey = reservation.idempotencyKey;
             refreshPendingState();
-            toast.success("Payment recorded successfully!");
-            onSuccess();
-        } catch (error) {
-            const ambiguous = paymentFailureIsAmbiguous(error);
-            const keepsPending = paymentFailureKeepsPendingIntent(error);
-            if (!keepsPending) {
+            setLoading(true);
+            try {
+                await handleAddTraderPayment({
+                    ...payloadBase,
+                    created_by: actorId,
+                    idempotency_key: idempotencyKey,
+                });
                 releasePaymentIntent(scope, idempotencyKey);
+                refreshPendingState();
+                toast.success("Payment recorded successfully!");
+                onSuccess();
+            } catch (error) {
+                const ambiguous = paymentFailureIsAmbiguous(error);
+                const keepsPending = paymentFailureKeepsPendingIntent(error);
+                if (!keepsPending) {
+                    releasePaymentIntent(scope, idempotencyKey);
+                }
+                refreshPendingState();
+                if (ambiguous) {
+                    toast.error("Payment outcome is unknown. Retry identical details safely (same idempotency key); check the receipt before discarding.");
+                } else if (keepsPending) {
+                    toast.error("Payment was not recorded, but the pending idempotency key was kept for a safe identical retry.");
+                } else {
+                    toast.error("Error recording payment");
+                }
+                console.error("Error recording payment:", error);
+            } finally {
+                setLoading(false);
             }
-            refreshPendingState();
-            if (ambiguous) {
-                toast.error("Payment outcome is unknown. Retry identical details safely (same idempotency key); check the receipt before discarding.");
-            } else if (keepsPending) {
-                toast.error("Payment was not recorded, but the pending idempotency key was kept for a safe identical retry.");
-            } else {
-                toast.error("Error recording payment");
-            }
-            console.error("Error recording payment:", error);
-        } finally {
-            setLoading(false);
-        }
+        }, message => toast.error(message));
     };
 
     return (
@@ -379,13 +382,16 @@ const PaymentForm = ({ traderId, onSuccess, onCancel }: {
                                             endpoint: ENDPOINT_LEGACY_TRADER_PAYMENT,
                                             traderId,
                                         };
-                                        for (const attempt of pendingIntents) {
-                                            if (!discardPendingPaymentIntent(scope, attempt.fingerprint)) {
-                                                refreshPendingState();
-                                                toast.error("Could not safely discard the pending attempt from browser storage.");
-                                                return;
-                                            }
-                                        }
+                                        void withPaymentLock(scope, async () => {
+                                          for (const attempt of pendingIntents) {
+                                              if (!discardPendingPaymentIntent(scope, attempt.fingerprint)) {
+                                                  refreshPendingState();
+                                                  toast.error("Could not safely discard the pending attempt from browser storage.");
+                                                  return;
+                                              }
+                                          }
+                                          refreshPendingState();
+                                        }, message => toast.error(message));
                                         setConfirmingDiscard(false);
                                         setDiscardAcknowledged(false);
                                         refreshPendingState();

@@ -26,6 +26,7 @@ import {
     paymentPayloadFingerprint,
     releasePaymentIntent,
     reservePaymentIntent,
+    withPaymentLock,
     type PaymentIntentStorageStatus,
     type PendingPaymentIntent,
 } from '@/app/utils/payment_idempotency';
@@ -161,65 +162,67 @@ const AppTradersModule: React.FC = () => {
             payment_mode: mode,
             screenshot_url: screenshot ?? null,
         });
-        const reservation = reservePaymentIntent(scope, fingerprint);
-        if (reservation.status === "missing_actor") {
-            setActionError("Sign in again to record a payment");
-            return;
-        }
-        if (reservation.status === "storage_error") {
-            setStorageStatus(reservation.reason);
-            setPendingIntents([]);
-            setActionError(
-                reservation.reason === "corrupt"
-                    ? "Saved payment progress is corrupted. No payment was sent; repair browser storage before trying again."
-                    : "Browser storage is unavailable, so payment progress cannot be kept safely. No payment was sent."
-            );
-            return;
-        }
-        if (reservation.status === "pending_resolution_required") {
-            setPendingIntents(reservation.pending);
-            setActionError(
-                "A previous payment attempt for this trader is unresolved. Retry identical details, or check the ledger/receipt and deliberately discard the pending attempt before recording a changed/new payment."
-            );
-            return;
-        }
-        const idempotencyKey = reservation.idempotencyKey;
-        refreshPendingState();
-        setBusy(true);
-        setActionError(null);
-        setActionSuccess(null);
-        try {
-            const payload: CreateTraderPaymentPayload = {
-                amount: amt,
-                payment_mode: mode,
-                screenshot_url: screenshot,
-                idempotency_key: idempotencyKey,
-            };
-            await createAppTraderPayment(selected.id, payload);
-            releasePaymentIntent(scope, idempotencyKey);
+        await withPaymentLock(scope, async () => {
+            const reservation = reservePaymentIntent(scope, fingerprint);
+            if (reservation.status === "missing_actor") {
+                setActionError("Sign in again to record a payment");
+                return;
+            }
+            if (reservation.status === "storage_error") {
+                setStorageStatus(reservation.reason);
+                setPendingIntents([]);
+                setActionError(
+                    reservation.reason === "corrupt"
+                        ? "Saved payment progress is corrupted. No payment was sent; repair browser storage before trying again."
+                        : "Browser storage is unavailable, so payment progress cannot be kept safely. No payment was sent."
+                );
+                return;
+            }
+            if (reservation.status === "pending_resolution_required") {
+                setPendingIntents(reservation.pending);
+                setActionError(
+                    "A previous payment attempt for this trader is unresolved. Retry identical details, or check the ledger/receipt and deliberately discard the pending attempt before recording a changed/new payment."
+                );
+                return;
+            }
+            const idempotencyKey = reservation.idempotencyKey;
             refreshPendingState();
-            queryClient.invalidateQueries({ queryKey: ['app-trader-ledger', selected.id] });
-            setShowPayment(false);
-            resetPayment();
-            setActionSuccess(`Payment of ₹${fmtMoney(String(amt))} recorded for ${selected.name}`);
-        } catch (e) {
-            const ambiguous = paymentFailureIsAmbiguous(e);
-            const keepsPending = paymentFailureKeepsPendingIntent(e);
-            if (!keepsPending) {
+            setBusy(true);
+            setActionError(null);
+            setActionSuccess(null);
+            try {
+                const payload: CreateTraderPaymentPayload = {
+                    amount: amt,
+                    payment_mode: mode,
+                    screenshot_url: screenshot,
+                    idempotency_key: idempotencyKey,
+                };
+                await createAppTraderPayment(selected.id, payload);
                 releasePaymentIntent(scope, idempotencyKey);
+                refreshPendingState();
+                queryClient.invalidateQueries({ queryKey: ['app-trader-ledger', selected.id] });
+                setShowPayment(false);
+                resetPayment();
+                setActionSuccess(`Payment of ₹${fmtMoney(String(amt))} recorded for ${selected.name}`);
+            } catch (e) {
+                const ambiguous = paymentFailureIsAmbiguous(e);
+                const keepsPending = paymentFailureKeepsPendingIntent(e);
+                if (!keepsPending) {
+                    releasePaymentIntent(scope, idempotencyKey);
+                }
+                refreshPendingState();
+                const message = e instanceof Error ? e.message : "Failed to record payment";
+                let suffix = "";
+                if (ambiguous) {
+                    suffix = ". The payment outcome is unknown — retrying identical details reuses the same idempotency key. Check the ledger/receipt before discarding.";
+                } else if (keepsPending) {
+                    suffix = ". The pending idempotency key was kept; resolve the error and retry identical details, or review and deliberately discard it.";
+                }
+                setActionError(`${message}${suffix}`);
+            } finally {
+                setBusy(false);
             }
-            refreshPendingState();
-            const message = e instanceof Error ? e.message : "Failed to record payment";
-            let suffix = "";
-            if (ambiguous) {
-                suffix = ". The payment outcome is unknown — retrying identical details reuses the same idempotency key. Check the ledger/receipt before discarding.";
-            } else if (keepsPending) {
-                suffix = ". The pending idempotency key was kept; resolve the error and retry identical details, or review and deliberately discard it.";
-            }
-            setActionError(`${message}${suffix}`);
-        } finally {
-            setBusy(false);
-        }
+        }, setActionError);
     };
 
     const applyFilter = () => {
@@ -436,13 +439,16 @@ const AppTradersModule: React.FC = () => {
                                                                 endpoint: ENDPOINT_LEDGER_PAYMENT,
                                                                 traderId: selected.id,
                                                             };
-                                                            for (const attempt of pendingIntents) {
-                                                                if (!discardPendingPaymentIntent(scope, attempt.fingerprint)) {
-                                                                    refreshPendingState();
-                                                                    setActionError("Could not safely discard the pending attempt from browser storage.");
-                                                                    return;
-                                                                }
-                                                            }
+                                                            void withPaymentLock(scope, async () => {
+                                                              for (const attempt of pendingIntents) {
+                                                                  if (!discardPendingPaymentIntent(scope, attempt.fingerprint)) {
+                                                                      refreshPendingState();
+                                                                      setActionError("Could not safely discard the pending attempt from browser storage.");
+                                                                      return;
+                                                                  }
+                                                              }
+                                                              refreshPendingState();
+                                                            }, setActionError);
                                                             setConfirmingDiscard(false);
                                                             setDiscardAcknowledged(false);
                                                             refreshPendingState();
