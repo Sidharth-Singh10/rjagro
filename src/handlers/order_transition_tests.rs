@@ -12,7 +12,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use chrono::Utc;
@@ -35,8 +35,8 @@ use super::supervisor_app::{
 use super::trader_app::{cancel_order_handler, create_order_handler};
 use super::trader_ledger::create_trader_payment_handler;
 use crate::models::{
-    CloseOrderPayload, CreateBatchSale, CreateOrderPayload, CreateTraderPaymentPayload,
-    RejectOrderPayload, WeightPayload,
+    ClearWeightQuery, CloseOrderPayload, CreateBatchSale, CreateOrderPayload,
+    CreateTraderPaymentPayload, RejectOrderPayload, WeightPayload,
 };
 
 static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -251,8 +251,8 @@ async fn create_fixture(
         db,
         "INSERT INTO batches \
          (line_id, supervisor_id, farmer_id, start_date, end_date, initial_bird_count, \
-          current_bird_count, status, farm_id) \
-         VALUES ($1, $2, $3, CURRENT_DATE, CURRENT_DATE, 0, 0, $4::batch_status, $5) \
+          current_bird_count, status, farm_id, bird_ledger_opening_count, bird_ledger_reconciled_at, bird_ledger_reconciled_by) \
+         VALUES ($1, $2, $3, CURRENT_DATE, CURRENT_DATE, 100, 100, $4::batch_status, $5, 100, now(), $2) \
          RETURNING batch_id AS id",
         vec![
             line_id.into(),
@@ -494,6 +494,73 @@ fn weight_payload(weight: &str, birds: i32) -> WeightPayload {
         actual_weight: dec(weight),
         actual_birds: birds,
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_sale_and_supervisor_close_cannot_oversell_without_summary() {
+    let Some(db) = connect_test_db().await else {
+        return;
+    };
+    let _guard = TEST_LOCK.lock().await;
+    let f = create_fixture(&db, "live", Some(OrderStatus::WeightEntered), false).await;
+    let order_id = f.order_id.unwrap();
+    let before = account_balance(&db, 110).await;
+    let (a, b) = (db.clone(), db.clone());
+    let (direct, close) = run_blocked(
+        &db,
+        f.batch_id,
+        async move {
+            create_batch_sale(
+                State(a),
+                Extension(f.supervisor_id.to_string()),
+                Json(CreateBatchSale {
+                    item_code: "DC101".into(),
+                    batch_id: f.batch_id,
+                    trader_id: f.legacy_trader_id,
+                    avg_weight: dec("110"),
+                    rate: dec("10"),
+                    quantity: dec("60.00"),
+                    payment_type: PaymentType::Receivable,
+                    created_by: f.supervisor_id,
+                    app_trader_id: Some(f.app_trader_id),
+                    sale_date: Utc::now().date_naive(),
+                }),
+            )
+            .await
+        },
+        async move {
+            close_order_handler(
+                State(b),
+                Path(order_id),
+                Extension(f.supervisor_id.to_string()),
+                Json(close_payload("110", 60, "10")),
+            )
+            .await
+        },
+    )
+    .await;
+    assert_ne!(direct.is_ok(), close.is_ok());
+    assert_eq!(direct.err().or(close.err()), Some(StatusCode::CONFLICT));
+    assert_eq!(account_balance(&db, 110).await - before, dec("1100"));
+    assert_eq!(
+        query_i32(
+            &db,
+            "SELECT current_bird_count AS id FROM batches WHERE batch_id=$1",
+            vec![f.batch_id.into()]
+        )
+        .await,
+        40
+    );
+    assert_eq!(query_i32(&db, "SELECT count(*)::integer AS id FROM batch_bird_movements WHERE batch_id=$1 AND movement_type='sale'", vec![f.batch_id.into()]).await, 1);
+    assert_eq!(
+        query_i32(
+            &db,
+            "SELECT count(*)::integer AS id FROM batch_sales WHERE batch_id=$1",
+            vec![f.batch_id.into()]
+        )
+        .await,
+        1
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -768,7 +835,17 @@ async fn competing_close_and_clear_weight_are_mutually_exclusive() {
             )
             .await
         },
-        async move { clear_weight_handler(State(db2), Path(order_id), Extension(actor2)).await },
+        async move {
+            clear_weight_handler(
+                State(db2),
+                Path(order_id),
+                Extension(actor2),
+                Query(ClearWeightQuery {
+                    confirm_expired: false,
+                }),
+            )
+            .await
+        },
     )
     .await;
 
@@ -814,8 +891,9 @@ async fn competing_close_and_clear_weight_are_mutually_exclusive() {
         assert_eq!(order.actual_birds, None);
         assert!(order.weight_entered_at.is_none());
         assert!(sales.is_empty());
-        assert_eq!(audits.len(), 1);
+        assert_eq!(audits.len(), 2);
         assert_eq!(audits[0].action, "weight_cleared");
+        assert_eq!(audits[1].action, "birds_cleared");
         assert_eq!(audits[0].old_value.as_deref(), Some("5.00"));
         assert_eq!(audits[0].new_value, None);
         assert_eq!(summary_state(&db, fixture).await, baseline_summary);
@@ -1113,7 +1191,15 @@ async fn batch_close_and_clear_weight_never_leave_pending_on_closed_batch() {
         batch_id,
         async move { close_batch_handler(State(db1), Path(batch_id)).await },
         async move {
-            clear_weight_handler(State(db2), Path(order_id), Extension(supervisor)).await
+            clear_weight_handler(
+                State(db2),
+                Path(order_id),
+                Extension(supervisor),
+                Query(ClearWeightQuery {
+                    confirm_expired: false,
+                }),
+            )
+            .await
         },
     )
     .await;
@@ -1138,10 +1224,11 @@ async fn batch_close_and_clear_weight_never_leave_pending_on_closed_batch() {
     if clear_result.is_ok() {
         assert_eq!(order.status, OrderStatus::Expired);
         assert!(order.expired_at.is_some());
-        assert_eq!(audits.len(), 2);
+        assert_eq!(audits.len(), 3);
         assert_eq!(audits[0].action, "weight_cleared");
-        assert_eq!(audits[1].actor_type, "system");
-        assert_eq!(audits[1].new_value.as_deref(), Some("EXPIRED"));
+        assert_eq!(audits[1].action, "birds_cleared");
+        assert_eq!(audits[2].actor_type, "system");
+        assert_eq!(audits[2].new_value.as_deref(), Some("EXPIRED"));
     } else {
         assert_eq!(clear_result.err(), Some(StatusCode::CONFLICT));
         assert_eq!(order.status, OrderStatus::WeightEntered);
@@ -1384,6 +1471,7 @@ async fn order_link_is_only_set_on_supervisor_close_and_is_unique() {
 
     let direct_one = create_batch_sale(
         State(db.clone()),
+        Extension(fixture.supervisor_id.to_string()),
         Json(CreateBatchSale {
             item_code: "DC101".to_string(),
             batch_id: fixture.batch_id,
@@ -1403,6 +1491,7 @@ async fn order_link_is_only_set_on_supervisor_close_and_is_unique() {
 
     let direct_two = create_batch_sale(
         State(db.clone()),
+        Extension(fixture.supervisor_id.to_string()),
         Json(CreateBatchSale {
             item_code: "DC101".to_string(),
             batch_id: fixture.batch_id,

@@ -187,6 +187,8 @@ pub async fn get_batch_by_id_handler(
                     activated_at: batch.activated_at,
                     closed_at: batch.closed_at,
                     farm,
+                    bird_ledger_reconciled_at: batch.bird_ledger_reconciled_at,
+                    bird_ledger_opening_count: batch.bird_ledger_opening_count,
                 };
 
                 Json(response).into_response()

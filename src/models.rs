@@ -199,6 +199,10 @@ pub struct BatchResponse {
     pub activated_at: Option<DateTimeWithTimeZone>,
     pub closed_at: Option<DateTimeWithTimeZone>,
     pub farm: Option<FarmInfo>,
+    /// Explicit ledger reconciliation timestamp; null means old/unreconciled
+    /// and bird-stock mutations are blocked for this batch.
+    pub bird_ledger_reconciled_at: Option<DateTimeWithTimeZone>,
+    pub bird_ledger_opening_count: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -985,6 +989,12 @@ pub struct AuditLogView {
 pub struct WeightPayload {
     pub actual_weight: Decimal,
     pub actual_birds: i32,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ClearWeightQuery {
+    #[serde(default)]
+    pub confirm_expired: bool,
 }
 
 #[derive(Deserialize)]

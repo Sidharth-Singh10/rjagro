@@ -6,86 +6,182 @@ use axum::{
 };
 use entity::{
     batch_allocation_lines, batch_allocations, batch_closure_summary, batches, bird_count_history,
-    items, ledger_accounts, ledger_entries,
+    items, ledger_entries,
     sea_orm_active_enums::{ItemCategory, RequirementStatus},
     stock_receipts, stock_returns,
 };
 use entity::{
     batch_requirements, inventory, inventory_movements, sea_orm_active_enums::MovementType,
 };
-use sea_orm::ColumnTrait;
+use sea_orm::sea_query::Expr;
 use sea_orm::{
-    prelude::Decimal, ActiveModelTrait, DatabaseConnection, EntityTrait, QueryFilter, Set,
+    prelude::Decimal, ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection,
+    DatabaseTransaction, DbBackend, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
 };
-use sea_orm::{DatabaseTransaction, IntoActiveModel, TransactionTrait};
 use uuid::Uuid;
 
 use crate::handlers::batch_sales::compute_total_expenses;
+use crate::handlers::bird_ledger::{
+    apply_bird_movement, lock_batch_row, lock_inventory_row, lock_reconciled_batch,
+    lock_stock_receipt_row, reverse_if_ledgered, whole_nonnegative_i32, whole_positive_i32,
+    BirdLedgerError, BirdMovementInput, BirdMovementKind,
+};
 use crate::handlers::lot_valuation::{relieve_lot, return_value_for_line};
 use crate::handlers::purchases::update_account_balance;
 use crate::models::{ApprovePayload, CreateStockReturn, ResponseMessage};
+
+async fn lock_requirement_row(
+    txn: &DatabaseTransaction,
+    requirement_id: i32,
+) -> Result<Option<batch_requirements::Model>, String> {
+    let query = batch_requirements::Entity::find_by_id(requirement_id);
+    if txn.get_database_backend() == DbBackend::Postgres {
+        query
+            .lock_exclusive()
+            .one(txn)
+            .await
+            .map_err(|e| format!("Failed to lock requirement {}: {}", requirement_id, e))
+    } else {
+        query
+            .one(txn)
+            .await
+            .map_err(|e| format!("Failed to fetch requirement {}: {}", requirement_id, e))
+    }
+}
 
 pub async fn decline_batch_requirement_handler(
     Path(requirement_id): Path<i32>,
     State(db): State<DatabaseConnection>,
 ) -> impl IntoResponse {
-    // Fetch the requirement by primary key
-    match batch_requirements::Entity::find_by_id(requirement_id)
-        .one(&db)
-        .await
-    {
-        Ok(Some(requirement)) => {
-            if requirement.status != RequirementStatus::Pending {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(ResponseMessage {
-                        message: format!(
-                            "Requirement {} cannot be declined — current status is {:?}",
-                            requirement_id, requirement.status
-                        ),
-                    }),
-                )
-                    .into_response();
-            }
-            let mut active_model = requirement.into_active_model();
-            active_model.status = Set(RequirementStatus::Decline);
-
-            match active_model.update(&db).await {
-                Ok(_) => (
-                    StatusCode::OK,
-                    Json(ResponseMessage {
-                        message: format!("Requirement {} declined successfully", requirement_id),
-                    }),
-                )
-                    .into_response(),
-                Err(e) => {
-                    eprintln!("Failed to update requirement {}: {}", requirement_id, e);
-                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
-                }
-            }
+    let txn = match db.begin().await {
+        Ok(txn) => txn,
+        Err(e) => {
+            eprintln!("Failed to start transaction: {}", e);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
-        Ok(None) => (
-            StatusCode::NOT_FOUND,
+    };
+
+    let requirement = match lock_requirement_row(&txn, requirement_id).await {
+        Ok(Some(requirement)) => requirement,
+        Ok(None) => {
+            let _ = txn.rollback().await;
+            return (
+                StatusCode::NOT_FOUND,
+                Json(ResponseMessage {
+                    message: format!("Requirement {} not found", requirement_id),
+                }),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            eprintln!("{}", e);
+            let _ = txn.rollback().await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
+    if requirement.status != RequirementStatus::Pending {
+        let _ = txn.rollback().await;
+        return (
+            StatusCode::BAD_REQUEST,
             Json(ResponseMessage {
-                message: format!("Requirement {} not found", requirement_id),
+                message: format!(
+                    "Requirement {} cannot be declined — current status is {:?}",
+                    requirement_id, requirement.status
+                ),
             }),
         )
-            .into_response(),
+            .into_response();
+    }
+
+    // Conditional update so a concurrent approval/decline can never be
+    // overwritten by a stale decision.
+    let updated = batch_requirements::Entity::update_many()
+        .col_expr(
+            batch_requirements::Column::Status,
+            Expr::value(RequirementStatus::Decline),
+        )
+        .filter(batch_requirements::Column::RequirementId.eq(requirement_id))
+        .filter(batch_requirements::Column::Status.eq(RequirementStatus::Pending))
+        .exec(&txn)
+        .await;
+    match updated {
+        Ok(res) if res.rows_affected == 1 => {}
+        Ok(_) => {
+            let _ = txn.rollback().await;
+            return (
+                StatusCode::CONFLICT,
+                Json(ResponseMessage {
+                    message: format!("Requirement {} was already decided", requirement_id),
+                }),
+            )
+                .into_response();
+        }
         Err(e) => {
-            eprintln!("Failed to fetch requirement {}: {}", requirement_id, e);
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            eprintln!("Failed to update requirement {}: {}", requirement_id, e);
+            let _ = txn.rollback().await;
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     }
+
+    if let Err(e) = txn.commit().await {
+        eprintln!("Transaction commit failed: {}", e);
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    (
+        StatusCode::OK,
+        Json(ResponseMessage {
+            message: format!("Requirement {} declined successfully", requirement_id),
+        }),
+    )
+        .into_response()
 }
 
 pub async fn approve_batch_requirement_handler(
     State(db): State<DatabaseConnection>,
+    Extension(sub): Extension<String>,
     Json(payload): Json<ApprovePayload>,
 ) -> impl IntoResponse {
-    // Start transaction
+    let requirement_id = payload.requirement_id;
+    approve_batch_requirement_inner(requirement_id, db, sub, payload).await
+}
+
+/// Route-ID variant: rejects a payload whose requirement_id disagrees with the
+/// URL parameter before opening a transaction.
+pub async fn approve_batch_requirement_by_id_handler(
+    Path(requirement_id): Path<i32>,
+    State(db): State<DatabaseConnection>,
+    Extension(sub): Extension<String>,
+    Json(payload): Json<ApprovePayload>,
+) -> impl IntoResponse {
+    if payload.requirement_id != requirement_id {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(ResponseMessage {
+                message: format!(
+                    "Payload requirement {} does not match route requirement {}",
+                    payload.requirement_id, requirement_id
+                ),
+            }),
+        )
+            .into_response();
+    }
+    approve_batch_requirement_inner(requirement_id, db, sub, payload).await
+}
+
+async fn approve_batch_requirement_inner(
+    requirement_id: i32,
+    db: DatabaseConnection,
+    sub: String,
+    payload: ApprovePayload,
+) -> axum::response::Response {
+    let actor_id = match sub.parse::<i32>() {
+        Ok(id) => id,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
     match db.begin().await {
         Ok(txn) => {
-            let result = approve_and_allocate(payload.requirement_id, payload, &txn).await;
+            let result = approve_and_allocate(requirement_id, actor_id, payload, &txn).await;
 
             match result {
                 Ok(msg) => {
@@ -97,7 +193,7 @@ pub async fn approve_batch_requirement_handler(
                 }
                 Err(e) => {
                     eprintln!("Transaction failed: {}", e);
-                    // rollback happens automatically when txn is dropped
+                    let _ = txn.rollback().await;
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
             }
@@ -111,37 +207,126 @@ pub async fn approve_batch_requirement_handler(
 
 async fn approve_and_allocate(
     requirement_id: i32,
+    actor_id: i32,
     payload: ApprovePayload,
     txn: &DatabaseTransaction,
 ) -> Result<String, String> {
-    use sea_orm::ActiveValue::Set;
+    if payload.requirement_id != requirement_id {
+        return Err(format!(
+            "Payload requirement {} does not match route requirement {}",
+            payload.requirement_id, requirement_id
+        ));
+    }
 
-    // 1. Fetch requirement
-    let requirement = batch_requirements::Entity::find_by_id(requirement_id)
+    // 1. Read the requirement first to learn its batch/item, then re-read it
+    // under lock after taking the batch lock so a stale decision cannot commit.
+    let initial_requirement = batch_requirements::Entity::find_by_id(requirement_id)
         .one(txn)
         .await
         .map_err(|e| format!("DB fetch error: {}", e))?
         .ok_or_else(|| format!("Requirement {} not found", requirement_id))?;
+    if initial_requirement.status != RequirementStatus::Pending {
+        return Err(format!(
+            "Requirement {} cannot be approved — current status is {:?}",
+            requirement_id, initial_requirement.status
+        ));
+    }
+    let initial_batch_id = initial_requirement.batch_id;
+    let item_code = initial_requirement.item_code.clone();
 
+    // Every line must be a positive allocation with a unique lot. The
+    // aggregate sum is computed only from validated lines so it can never
+    // diverge from the lines actually relieved.
+    if payload.lines.is_empty() {
+        return Err("At least one allocation line is required".to_string());
+    }
+    let mut seen_lots = std::collections::HashSet::new();
+    for line in &payload.lines {
+        if line.qty <= Decimal::ZERO {
+            return Err(format!(
+                "Allocation line quantity must be greater than zero (lot {})",
+                line.lot_id
+            ));
+        }
+        if !seen_lots.insert(line.lot_id) {
+            return Err(format!("Duplicate allocation line for lot {}", line.lot_id));
+        }
+    }
+    let total_allocated_qty: Decimal = payload.lines.iter().map(|l| l.qty).sum();
+    if total_allocated_qty <= Decimal::ZERO {
+        return Err("Allocation quantity must be greater than zero".to_string());
+    }
+
+    let item = items::Entity::find_by_id(item_code.clone())
+        .one(txn)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to fetch item {}: {}", item_code, e);
+            format!("Failed to fetch item: {}", e)
+        })?
+        .ok_or_else(|| {
+            tracing::error!("Item {} not found", item_code);
+            format!("Item {} not found", item_code)
+        })?;
+    let is_chicks = item.item_category == ItemCategory::Chicks;
+
+    let chick_additions: Option<i32> = if is_chicks {
+        // Validate every chick allocation line is a whole bird count, not just
+        // that the decimal sum happens to land on a whole number.
+        let mut sum = 0i32;
+        for line in &payload.lines {
+            let qty = whole_positive_i32(line.qty, "Chick allocation line quantity")
+                .map_err(|e| e.to_string())?;
+            sum = sum
+                .checked_add(qty)
+                .ok_or_else(|| "Chick allocation quantity overflows".to_string())?;
+        }
+        Some(sum)
+    } else {
+        None
+    };
+
+    // Lock order: batch (chicks only, reconciliation-gated) -> requirement ->
+    // inventory -> lots. Feed/medicine is never blocked by a missing bird
+    // opening reconciliation.
+    if is_chicks {
+        lock_reconciled_batch(txn, initial_batch_id)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    let requirement = lock_requirement_row(txn, requirement_id)
+        .await?
+        .ok_or_else(|| format!("Requirement {} not found", requirement_id))?;
     if requirement.status != RequirementStatus::Pending {
         return Err(format!(
             "Requirement {} cannot be approved — current status is {:?}",
             requirement_id, requirement.status
         ));
     }
+    if requirement.batch_id != initial_batch_id {
+        return Err(format!(
+            "Requirement {} batch changed while approving",
+            requirement_id
+        ));
+    }
 
-    // 2. Update requirement status -> Accept
-    let mut active_model = requirement.clone().into_active_model();
-    active_model.status = Set(RequirementStatus::Accept);
-    active_model
-        .update(txn)
+    // 2. Claim the pending requirement atomically.
+    let updated = batch_requirements::Entity::update_many()
+        .col_expr(
+            batch_requirements::Column::Status,
+            Expr::value(RequirementStatus::Accept),
+        )
+        .filter(batch_requirements::Column::RequirementId.eq(requirement_id))
+        .filter(batch_requirements::Column::Status.eq(RequirementStatus::Pending))
+        .exec(txn)
         .await
         .map_err(|e| format!("Failed to update requirement: {}", e))?;
-
-    // 3. Compute total allocated qty and validate
-    let total_allocated_qty: Decimal = payload.lines.iter().map(|l| l.qty).sum();
-    if total_allocated_qty <= Decimal::ZERO {
-        return Err("Allocation quantity must be greater than zero".to_string());
+    if updated.rows_affected != 1 {
+        return Err(format!(
+            "Requirement {} was already decided",
+            requirement_id
+        ));
     }
 
     // 3. Insert allocation
@@ -151,7 +336,7 @@ async fn approve_and_allocate(
         allocated_qty: Set(total_allocated_qty),
         allocation_date: Set(payload.allocation_date),
         allocated_value: Set(Decimal::ZERO), // to be updated after allocation
-        allocated_by: Set(payload.allocated_by),
+        allocated_by: Set(actor_id),
     };
 
     let allocation_model = allocation
@@ -159,35 +344,27 @@ async fn approve_and_allocate(
         .await
         .map_err(|e| format!("Failed to insert allocation: {}", e))?;
 
-    // 4. Update inventory (deduct allocated qty)
-    if let Some(inv) = inventory::Entity::find_by_id(requirement.item_code.clone())
-        .one(txn)
+    // 4. Lock the shared inventory row and deduct allocated qty.
+    let inv = lock_inventory_row(txn, &requirement.item_code)
         .await
-        .map_err(|e| format!("Failed to fetch inventory: {}", e))?
-    {
-        let mut active_inv: inventory::ActiveModel = inv.into();
-        let current = active_inv.current_qty.take().unwrap_or_default();
-
-        if current < total_allocated_qty {
-            return Err(format!(
-                "Not enough stock for item {}. Required: {}, Available: {}",
-                requirement.item_code, total_allocated_qty, current
-            ));
-
-        }
-        active_inv.current_qty = Set(current - total_allocated_qty);
-        active_inv.last_updated = Set(chrono::Utc::now().into());
-
-        active_inv
-            .update(txn)
-            .await
-            .map_err(|e| format!("Failed to update inventory: {}", e))?;
-    } else {
+        .map_err(|e| e.to_string())?;
+    let current = inv.current_qty;
+    if is_chicks {
+        whole_nonnegative_i32(current, "Chick inventory quantity").map_err(|e| e.to_string())?;
+    }
+    if current < total_allocated_qty {
         return Err(format!(
-            "No inventory record found for item {}",
-            requirement.item_code
+            "Not enough stock for item {}. Required: {}, Available: {}",
+            requirement.item_code, total_allocated_qty, current
         ));
     }
+    let mut active_inv: inventory::ActiveModel = inv.into();
+    active_inv.current_qty = Set(current - total_allocated_qty);
+    active_inv.last_updated = Set(chrono::Utc::now().into());
+    active_inv
+        .update(txn)
+        .await
+        .map_err(|e| format!("Failed to update inventory: {}", e))?;
 
     // 5. Insert inventory movement (OUT)
     let movement = inventory_movements::ActiveModel {
@@ -196,6 +373,7 @@ async fn approve_and_allocate(
         movement_type: Set(MovementType::Allocation),
         qty_change: Set(-total_allocated_qty),
         reference_id: Set(Some(allocation_model.allocation_id)),
+        movement_date: Set(chrono::Utc::now().into()),
         ..Default::default()
     };
 
@@ -209,27 +387,33 @@ async fn approve_and_allocate(
     // -----------------------------------------------------------
     let mut total_value = Decimal::ZERO;
 
-    for line in &payload.lines {
-        if line.qty <= Decimal::ZERO {
-            continue;
-        }
-
-        // Fetch the specific lot
-        let receipt = stock_receipts::Entity::find_by_id(line.lot_id)
-            .one(txn)
+    // Lock every referenced lot in deterministic lot_id order before touching
+    // any of them, so different batches sharing lots cannot race.
+    let mut lot_ids: Vec<i32> = payload.lines.iter().map(|l| l.lot_id).collect();
+    lot_ids.sort_unstable();
+    let mut locked_lots: std::collections::HashMap<i32, stock_receipts::Model> =
+        std::collections::HashMap::with_capacity(lot_ids.len());
+    for lot_id in lot_ids {
+        let receipt = lock_stock_receipt_row(txn, lot_id)
             .await
-            .map_err(|e| format!("Failed to fetch lot {}: {}", line.lot_id, e))?
-            .ok_or_else(|| format!("Lot {} not found", line.lot_id))?;
-
-        // Validate item code matches the requirement
+            .map_err(|e| e.to_string())?;
         if receipt.item_code != requirement.item_code {
             return Err(format!(
                 "Lot {} item {} does not match requirement item {}",
-                line.lot_id, receipt.item_code, requirement.item_code
+                lot_id, receipt.item_code, requirement.item_code
             ));
         }
+        if is_chicks {
+            whole_nonnegative_i32(receipt.remaining_qty, "Chick lot remaining quantity")
+                .map_err(|e| e.to_string())?;
+        }
+        locked_lots.insert(lot_id, receipt);
+    }
 
-        // Validate sufficient remaining quantity
+    for line in &payload.lines {
+        let receipt = locked_lots
+            .remove(&line.lot_id)
+            .ok_or_else(|| format!("Lot {} not found", line.lot_id))?;
         if receipt.remaining_qty < line.qty {
             return Err(format!(
                 "Lot {} has only {} remaining (requested {})",
@@ -239,7 +423,6 @@ async fn approve_and_allocate(
 
         let line_value = relieve_lot(txn, &receipt, line.qty).await?;
 
-        // Insert allocation line
         let al = batch_allocation_lines::ActiveModel {
             allocation_line_id: Default::default(),
             allocation_id: Set(allocation_model.allocation_id),
@@ -253,9 +436,9 @@ async fn approve_and_allocate(
             .await
             .map_err(|e| format!("Failed to insert allocation line: {}", e))?;
 
-        // Update lot remaining qty
+        let remaining_before = receipt.remaining_qty;
         let mut r_active: stock_receipts::ActiveModel = receipt.into();
-        r_active.remaining_qty = Set(r_active.remaining_qty.take().unwrap() - line.qty);
+        r_active.remaining_qty = Set(remaining_before - line.qty);
         r_active
             .update(txn)
             .await
@@ -283,18 +466,6 @@ async fn approve_and_allocate(
         }
     }
 
-    let item = items::Entity::find_by_id(requirement.item_code.clone())
-        .one(txn)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to fetch item {}: {}", requirement.item_code, e);
-            format!("Failed to fetch item: {}", e)
-        })?
-        .ok_or_else(|| {
-            tracing::error!("Item {} not found", requirement.item_code);
-            format!("Item {} not found", requirement.item_code)
-        })?;
-
     let (asset_account_id, expense_account_id) = match item.item_category {
         ItemCategory::Medicine => (102_i32, 107_i32), // inventory-medicine -> farm-expense
         ItemCategory::Feed => (103_i32, 107_i32),     // inventory-feed -> farm-expense
@@ -302,13 +473,10 @@ async fn approve_and_allocate(
         ItemCategory::FinishedBirds => (105_i32, 107_i32), // this is wrong
     };
 
-    if let ItemCategory::Chicks = item.item_category {
-        let additions_i32: i32 = total_allocated_qty
-            .to_string()
-            .parse::<i32>()
-            .unwrap_or_default();
-
-        // Insert bird count history
+    if let Some(additions_i32) = chick_additions {
+        // The informational history row is a log only; the shared ledger path
+        // is the single place that changes the batch balance, so the bird is
+        // never counted twice.
         let bird_history = bird_count_history::ActiveModel {
             record_id: Default::default(),
             batch_id: Set(requirement.batch_id),
@@ -327,22 +495,25 @@ async fn approve_and_allocate(
             .await
             .map_err(|e| format!("Failed to insert bird_count_history: {}", e))?;
 
-        // Update batches.current_bird_count and initial_bird_count
-        if let Some(batch) = batches::Entity::find_by_id(requirement.batch_id)
-            .one(txn)
-            .await
-            .map_err(|e| format!("Failed to fetch batch {}: {}", requirement.batch_id, e))?
-        {
-            let current = batch.current_bird_count;
-            let initial = batch.initial_bird_count;
-            let mut batch_active: batches::ActiveModel = batch.into();
-            batch_active.current_bird_count = Set(current + additions_i32);
-            batch_active.initial_bird_count = Set(initial + additions_i32);
-            batch_active
-                .update(txn)
-                .await
-                .map_err(|e| format!("Failed to update batch bird count: {}", e))?;
-        }
+        apply_bird_movement(
+            txn,
+            BirdMovementInput {
+                batch_id: requirement.batch_id,
+                kind: BirdMovementKind::ChickAllocation,
+                delta: additions_i32,
+                movement_date: payload.allocation_date,
+                actor_id: Some(actor_id),
+                source_table: "batch_allocations",
+                source_id: allocation_model.allocation_id,
+                reverses_movement_id: None,
+                notes: format!(
+                    "{} chicks allocated via requirement {} (allocation #{})",
+                    additions_i32, requirement_id, allocation_model.allocation_id
+                ),
+            },
+        )
+        .await
+        .map_err(|e: BirdLedgerError| e.to_string())?;
     }
 
     let txn_group_id = Uuid::new_v4();
@@ -360,7 +531,7 @@ async fn approve_and_allocate(
         ))),
         txn_group_id: Set(txn_group_id),
         reference_id: Set(Some(allocation_model.allocation_id)),
-        created_by: Set(Some(payload.allocated_by)),
+        created_by: Set(Some(actor_id)),
         created_at: Set(chrono::Utc::now().into()),
     };
 
@@ -381,7 +552,7 @@ async fn approve_and_allocate(
         txn_date: Set(chrono::Utc::now().date_naive()),
         reference_table: Set(Some("allocations".into())),
         reference_id: Set(Some(allocation_model.allocation_id)),
-        created_by: Set(Some(payload.allocated_by)),
+        created_by: Set(Some(actor_id)),
         created_at: Set(chrono::Utc::now().into()),
         txn_group_id: Set(txn_group_id),
     };
@@ -391,77 +562,15 @@ async fn approve_and_allocate(
         format!("Failed to insert debit entry: {}", e)
     })?;
 
-    if let Some(asset_account) = ledger_accounts::Entity::find_by_id(asset_account_id)
-        .one(txn)
-        .await
-        .map_err(|e| {
-            tracing::error!("Failed to fetch asset account {}: {}", asset_account_id, e);
-            format!("Failed to fetch asset account: {}", e)
-        })?
-    {
-        let mut asset_active: ledger_accounts::ActiveModel = asset_account.into();
-        let current_balance = asset_active.current_balance.take().unwrap_or_default();
-        tracing::debug!(
-            "Asset account {} current_balance={} total_value={}",
-            asset_account_id,
-            current_balance,
-            total_value
-        );
-
-        asset_active.current_balance = Set(current_balance - total_value);
-
-        asset_active.update(txn).await.map_err(|e| {
-            tracing::error!(
-                "Failed to update asset account {} balance: {}",
-                asset_account_id,
-                e
-            );
-            format!("Failed to update asset account balance: {}", e)
-        })?;
-        tracing::info!(
-            "Updated asset account {} balance -> {}",
-            asset_account_id,
-            current_balance - total_value
-        );
-    }
-
-    if let Some(expense_account) = ledger_accounts::Entity::find_by_id(expense_account_id)
-        .one(txn)
-        .await
-        .map_err(|e| {
-            tracing::error!(
-                "Failed to fetch expense account {}: {}",
-                expense_account_id,
-                e
-            );
-            format!("Failed to fetch expense account: {}", e)
-        })?
-    {
-        let mut expense_active: ledger_accounts::ActiveModel = expense_account.into();
-        let current_balance = expense_active.current_balance.take().unwrap_or_default();
-        tracing::debug!(
-            "Expense account {} current_balance={} total_value={}",
-            expense_account_id,
-            current_balance,
-            total_value
-        );
-
-        expense_active.current_balance = Set(current_balance + total_value);
-
-        expense_active.update(txn).await.map_err(|e| {
-            tracing::error!(
-                "Failed to update expense account {} balance: {}",
-                expense_account_id,
-                e
-            );
-            format!("Failed to update expense account balance: {}", e)
-        })?;
-        tracing::info!(
-            "Updated expense account {} balance -> {}",
-            expense_account_id,
-            current_balance + total_value
-        );
-    }
+    crate::handlers::purchases::update_account_balances(
+        txn,
+        vec![
+            (asset_account_id, total_value, false),
+            (expense_account_id, total_value, true),
+        ],
+    )
+    .await
+    .map_err(|_| "Failed to update inventory and expense balances".to_string())?;
 
     Ok(format!(
         "Requirement {} approved, allocation created, inventory updated, and movement logged",
@@ -474,8 +583,12 @@ pub async fn create_stock_return(
     Extension(sub): Extension<String>,
     Json(payload): Json<CreateStockReturn>,
 ) -> impl IntoResponse {
-    // Ledger entries are attributed to the authenticated user.
-    let created_by = sub.parse::<i32>().unwrap_or(1);
+    // Ledger entries and bird movements are attributed to the authenticated
+    // user; never fall back to a default actor.
+    let created_by = match sub.parse::<i32>() {
+        Ok(id) => id,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
     // Start transaction
     match db.begin().await {
         Ok(txn) => {
@@ -511,25 +624,104 @@ async fn process_stock_return(
     created_by: i32,
     txn: &DatabaseTransaction,
 ) -> Result<String, String> {
-    // 1. Fetch the allocation line to verify and get details
-    let allocation_line = batch_allocation_lines::Entity::find_by_id(payload.allocation_line_id)
+    // 1. Validate quantity and fetch the allocation line to verify details.
+    if payload.return_qty <= Decimal::ZERO {
+        return Err("Return quantity must be greater than zero".to_string());
+    }
+
+    let initial_line = batch_allocation_lines::Entity::find_by_id(payload.allocation_line_id)
         .one(txn)
         .await
         .map_err(|e| format!("Failed to fetch allocation line: {}", e))?
         .ok_or_else(|| format!("Allocation line {} not found", payload.allocation_line_id))?;
 
-    if payload.return_qty <= Decimal::ZERO {
-        return Err("Return quantity must be greater than zero".to_string());
-    }
+    // 2. Fetch the allocation + requirement + item so we know the owning batch
+    // (from the requirement, even when the line.batch_id is NULL) and whether
+    // this is a chick (bird-stock) return before acquiring write locks.
+    let allocation = batch_allocations::Entity::find_by_id(initial_line.allocation_id)
+        .one(txn)
+        .await
+        .map_err(|e| format!("Failed to fetch allocation: {}", e))?
+        .ok_or_else(|| format!("Allocation {} not found", initial_line.allocation_id))?;
 
-    // The return must be recorded against the batch that owns the allocation.
-    if let Some(line_batch_id) = allocation_line.batch_id {
-        if line_batch_id != payload.batch_id {
+    let requirement = entity::batch_requirements::Entity::find()
+        .filter(entity::batch_requirements::Column::RequirementId.eq(allocation.requirement_id))
+        .one(txn)
+        .await
+        .map_err(|e| format!("Failed to fetch requirement: {}", e))?
+        .ok_or_else(|| {
+            format!(
+                "Requirement not found for allocation {}",
+                allocation.allocation_id
+            )
+        })?;
+
+    let owning_batch_id = requirement.batch_id;
+    if let Some(line_batch_id) = initial_line.batch_id {
+        if line_batch_id != owning_batch_id {
             return Err(format!(
-                "Allocation line {} belongs to batch {}, not batch {}",
-                payload.allocation_line_id, line_batch_id, payload.batch_id
+                "Allocation line {} batch {} disagrees with requirement batch {}",
+                payload.allocation_line_id, line_batch_id, owning_batch_id
             ));
         }
+    }
+    if payload.batch_id != owning_batch_id {
+        return Err(format!(
+            "Allocation line {} belongs to batch {} (via requirement), not batch {}",
+            payload.allocation_line_id, owning_batch_id, payload.batch_id
+        ));
+    }
+
+    let item_code = requirement.item_code.clone();
+    let item = items::Entity::find_by_id(item_code.clone())
+        .one(txn)
+        .await
+        .map_err(|e| format!("Failed to fetch item: {}", e))?
+        .ok_or_else(|| format!("Item {} not found", item_code))?;
+    let is_chicks = item.item_category == ItemCategory::Chicks;
+
+    let chick_return_qty: Option<i32> = if is_chicks {
+        Some(whole_positive_i32(payload.return_qty, "Return quantity").map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    // Lock order for batch stock: batch row first, then child rows. Chicks are
+    // gated on an explicit bird opening reconciliation; feed/medicine are not.
+    if is_chicks {
+        lock_reconciled_batch(txn, owning_batch_id)
+            .await
+            .map_err(|e| e.to_string())?;
+    } else {
+        lock_batch_row(txn, owning_batch_id)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    // Lock the allocation line on PostgreSQL so concurrent returns serialise
+    // their aggregate cap check.
+    let allocation_line = if txn.get_database_backend() == sea_orm::DbBackend::Postgres {
+        batch_allocation_lines::Entity::find_by_id(payload.allocation_line_id)
+            .lock_exclusive()
+            .one(txn)
+            .await
+    } else {
+        batch_allocation_lines::Entity::find_by_id(payload.allocation_line_id)
+            .one(txn)
+            .await
+    }
+    .map_err(|e| format!("Failed to fetch allocation line: {}", e))?
+    .ok_or_else(|| format!("Allocation line {} not found", payload.allocation_line_id))?;
+
+    if let Some(line_batch_id) = allocation_line.batch_id {
+        if line_batch_id != owning_batch_id {
+            return Err(format!(
+                "Allocation line {} batch {} disagrees with requirement batch {}",
+                payload.allocation_line_id, line_batch_id, owning_batch_id
+            ));
+        }
+    }
+    if allocation_line.allocation_id != allocation.allocation_id {
+        return Err("Allocation line changed while returning stock".to_string());
     }
 
     // Validate against the *remaining* allocated quantity: earlier returns on
@@ -562,32 +754,11 @@ async fn process_stock_return(
     let computed_return_value =
         return_value_for_line(txn, &allocation_line, payload.return_qty).await?;
 
-    // 2. Fetch the allocation to get item details
-    let allocation = batch_allocations::Entity::find_by_id(allocation_line.allocation_id)
-        .one(txn)
-        .await
-        .map_err(|e| format!("Failed to fetch allocation: {}", e))?
-        .ok_or_else(|| format!("Allocation {} not found", allocation_line.allocation_id))?;
-
-    let requirement = entity::batch_requirements::Entity::find()
-        .filter(entity::batch_requirements::Column::RequirementId.eq(allocation.requirement_id))
-        .one(txn)
-        .await
-        .map_err(|e| format!("Failed to fetch requirement: {}", e))?
-        .ok_or_else(|| {
-            format!(
-                "Requirement not found for allocation {}",
-                allocation.allocation_id
-            )
-        })?;
-
-    let item_code = requirement.item_code.clone();
-
     // 3. Insert stock return record (value computed server-side from the line)
     let stock_return = stock_returns::ActiveModel {
         return_id: Default::default(),
         allocation_line_id: Set(payload.allocation_line_id),
-        batch_id: Set(payload.batch_id),
+        batch_id: Set(owning_batch_id),
         return_qty: Set(payload.return_qty),
         unit_cost: Set(unit_cost),
         return_value: Set(computed_return_value),
@@ -600,25 +771,21 @@ async fn process_stock_return(
         .await
         .map_err(|e| format!("Failed to insert stock return: {}", e))?;
 
-    // 4. Update inventory (add back returned qty)
-    if let Some(inv) = inventory::Entity::find_by_id(item_code.clone())
-        .one(txn)
+    // 4. Lock the shared inventory row and add back returned qty.
+    let inv = lock_inventory_row(txn, &item_code)
         .await
-        .map_err(|e| format!("Failed to fetch inventory: {}", e))?
-    {
-        let mut active_inv: inventory::ActiveModel = inv.into();
-        let current = active_inv.current_qty.take().unwrap_or_default();
-
-        active_inv.current_qty = Set(current + payload.return_qty);
-        active_inv.last_updated = Set(chrono::Utc::now().into());
-
-        active_inv
-            .update(txn)
-            .await
-            .map_err(|e| format!("Failed to update inventory: {}", e))?;
-    } else {
-        return Err(format!("No inventory record found for item {}", item_code));
+        .map_err(|e| e.to_string())?;
+    let current = inv.current_qty;
+    if is_chicks {
+        whole_nonnegative_i32(current, "Chick inventory quantity").map_err(|e| e.to_string())?;
     }
+    let mut active_inv: inventory::ActiveModel = inv.into();
+    active_inv.current_qty = Set(current + payload.return_qty);
+    active_inv.last_updated = Set(chrono::Utc::now().into());
+    active_inv
+        .update(txn)
+        .await
+        .map_err(|e| format!("Failed to update inventory: {}", e))?;
 
     // 5. Insert inventory movement (IN - return)
     let movement = inventory_movements::ActiveModel {
@@ -627,6 +794,7 @@ async fn process_stock_return(
         movement_type: Set(MovementType::Adjustment),
         qty_change: Set(payload.return_qty),
         reference_id: Set(Some(return_model.return_id)),
+        movement_date: Set(chrono::Utc::now().into()),
         ..Default::default()
     };
 
@@ -635,27 +803,23 @@ async fn process_stock_return(
         .await
         .map_err(|e| format!("Failed to insert inventory movement: {}", e))?;
 
-    // 6. Restore stock to the lot (FIFO reversal)
-    let receipt = stock_receipts::Entity::find_by_id(allocation_line.lot_id)
-        .one(txn)
+    // 6. Lock and restore stock to the lot (FIFO reversal).
+    let receipt = lock_stock_receipt_row(txn, allocation_line.lot_id)
         .await
-        .map_err(|e| format!("Failed to fetch stock receipt: {}", e))?
-        .ok_or_else(|| format!("Stock receipt {} not found", allocation_line.lot_id))?;
-
-    let mut receipt_active: stock_receipts::ActiveModel = receipt.clone().into();
-    receipt_active.remaining_qty = Set(receipt.remaining_qty + payload.return_qty);
+        .map_err(|e| e.to_string())?;
+    if is_chicks {
+        whole_nonnegative_i32(receipt.remaining_qty, "Chick lot remaining quantity")
+            .map_err(|e| e.to_string())?;
+    }
+    let remaining_before = receipt.remaining_qty;
+    let mut receipt_active: stock_receipts::ActiveModel = receipt.into();
+    receipt_active.remaining_qty = Set(remaining_before + payload.return_qty);
     receipt_active
         .update(txn)
         .await
         .map_err(|e| format!("Failed to update stock receipt: {}", e))?;
 
-    // 7. Fetch item to determine category for ledger accounts
-    let item = items::Entity::find_by_id(item_code.clone())
-        .one(txn)
-        .await
-        .map_err(|e| format!("Failed to fetch item: {}", e))?
-        .ok_or_else(|| format!("Item {} not found", item_code))?;
-
+    // 7. Determine ledger accounts from the item fetched above.
     let (asset_account_id, expense_account_id) = match item.item_category {
         ItemCategory::Medicine => (102_i32, 107_i32),
         ItemCategory::Feed => (103_i32, 107_i32),
@@ -663,48 +827,30 @@ async fn process_stock_return(
         ItemCategory::FinishedBirds => (105_i32, 107_i32),
     };
 
-    // 8. Handle bird count reversal for Chicks category
-    // if let ItemCategory::Chicks = item.item_category {
-    //     let return_qty_i32: i32 = payload
-    //         .return_qty
-    //         .to_string()
-    //         .parse::<i32>()
-    //         .unwrap_or_default();
-
-    //     // Insert bird count history (negative adjustment)
-    //     let bird_history = bird_count_history::ActiveModel {
-    //         record_id: Default::default(),
-    //         batch_id: Set(payload.batch_id),
-    //         record_date: Set(payload.return_date),
-    //         deaths: Set(return_qty_i32),
-    //         additions: Set(0),
-    //         notes: Set(format!(
-    //             "{} birds returned on {} (Return #{})",
-    //             return_qty_i32, payload.return_date, return_model.return_id
-    //         )),
-    //         created_at: Set(chrono::Utc::now().into()),
-    //     };
-
-    //     bird_history
-    //         .insert(txn)
-    //         .await
-    //         .map_err(|e| format!("Failed to insert bird_count_history: {}", e))?;
-
-    //     // Update batches.current_bird_count (decrease)
-    //     if let Some(batch) = batches::Entity::find_by_id(payload.batch_id)
-    //         .one(txn)
-    //         .await
-    //         .map_err(|e| format!("Failed to fetch batch {}: {}", payload.batch_id, e))?
-    //     {
-    //         let current = batch.current_bird_count.unwrap_or(0);
-    //         let mut batch_active: batches::ActiveModel = batch.into();
-    //         batch_active.current_bird_count = Set(Some(current - return_qty_i32));
-    //         batch_active
-    //             .update(txn)
-    //             .await
-    //             .map_err(|e| format!("Failed to update batch bird count: {}", e))?;
-    //     }
-    // }
+    // 8. Returning chicks takes them out of the batch's live bird stock (and
+    // placement count) through the shared append-only ledger. Returned birds
+    // are not mortality, so no bird_count_history deaths row is fabricated.
+    if let Some(return_qty_i32) = chick_return_qty {
+        apply_bird_movement(
+            txn,
+            BirdMovementInput {
+                batch_id: owning_batch_id,
+                kind: BirdMovementKind::StockReturn,
+                delta: -return_qty_i32,
+                movement_date: payload.return_date,
+                actor_id: Some(created_by),
+                source_table: "stock_returns",
+                source_id: return_model.return_id,
+                reverses_movement_id: None,
+                notes: format!(
+                    "{} chicks returned to stock on {} (return #{})",
+                    return_qty_i32, payload.return_date, return_model.return_id
+                ),
+            },
+        )
+        .await
+        .map_err(|e: BirdLedgerError| e.to_string())?;
+    }
 
     // 9. Create ledger entries (reverse the allocation entries)
     let txn_group_id = Uuid::new_v4();
@@ -758,40 +904,20 @@ async fn process_stock_return(
         .map_err(|e| format!("Failed to insert credit entry: {}", e))?;
 
     // 10. Update ledger account balances
-    if let Some(asset_account) = ledger_accounts::Entity::find_by_id(asset_account_id)
-        .one(txn)
-        .await
-        .map_err(|e| format!("Failed to fetch asset account: {}", e))?
-    {
-        let mut asset_active: ledger_accounts::ActiveModel = asset_account.into();
-        let current_balance = asset_active.current_balance.take().unwrap_or_default();
-        asset_active.current_balance = Set(current_balance + computed_return_value);
-
-        asset_active
-            .update(txn)
-            .await
-            .map_err(|e| format!("Failed to update asset account balance: {}", e))?;
-    }
-
-    if let Some(expense_account) = ledger_accounts::Entity::find_by_id(expense_account_id)
-        .one(txn)
-        .await
-        .map_err(|e| format!("Failed to fetch expense account: {}", e))?
-    {
-        let mut expense_active: ledger_accounts::ActiveModel = expense_account.into();
-        let current_balance = expense_active.current_balance.take().unwrap_or_default();
-        expense_active.current_balance = Set(current_balance - computed_return_value);
-
-        expense_active
-            .update(txn)
-            .await
-            .map_err(|e| format!("Failed to update expense account balance: {}", e))?;
-    }
+    crate::handlers::purchases::update_account_balances(
+        txn,
+        vec![
+            (asset_account_id, computed_return_value, true),
+            (expense_account_id, computed_return_value, false),
+        ],
+    )
+    .await
+    .map_err(|_| "Failed to update inventory and expense balances".to_string())?;
 
     // 11. Keep the batch closure summary in step with the return, so a return
     // recorded after the batch closed (or after the last sale) does not leave
     // a stale gross profit behind.
-    refresh_batch_closure_summary(payload.batch_id, txn).await?;
+    refresh_batch_closure_summary(owning_batch_id, txn).await?;
 
     Ok(format!(
         "Stock return {} created successfully. Inventory restored, ledger entries reversed, and movements logged.",
@@ -817,8 +943,20 @@ async fn refresh_batch_closure_summary(
             .await
             .map_err(|e| format!("Failed to recompute batch expenses: {}", e))?;
         let revenue = summary.revenue;
+        let batch = batches::Entity::find_by_id(batch_id)
+            .one(txn)
+            .await
+            .map_err(|e| format!("Failed to fetch batch for closure summary: {}", e))?;
         let mut active: batch_closure_summary::ActiveModel = summary.into();
         active.gross_profit = Set(revenue - total_expenses);
+        if let Some(batch) = batch {
+            // Only sync stock counts for reconciled batches; legacy
+            // unreconciled summaries remain untouched until opening reconcile.
+            if batch.bird_ledger_reconciled_at.is_some() {
+                active.available_chicken_count = Set(batch.current_bird_count);
+                active.initial_chicken_count = Set(batch.initial_bird_count);
+            }
+        }
         active
             .update(txn)
             .await
@@ -833,10 +971,15 @@ async fn refresh_batch_closure_summary(
 pub async fn delete_stock_return_handler(
     State(db): State<DatabaseConnection>,
     Path(return_id): Path<i32>,
+    Extension(sub): Extension<String>,
 ) -> impl IntoResponse {
+    let actor_id = match sub.parse::<i32>() {
+        Ok(id) => id,
+        Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
+    };
     match db.begin().await {
         Ok(txn) => {
-            let result = process_delete_stock_return(return_id, &txn).await;
+            let result = process_delete_stock_return(return_id, actor_id, &txn).await;
 
             match result {
                 Ok(msg) => {
@@ -865,43 +1008,196 @@ pub async fn delete_stock_return_handler(
 
 async fn process_delete_stock_return(
     return_id: i32,
+    actor_id: i32,
     txn: &DatabaseTransaction,
 ) -> Result<String, String> {
-    // 1. Fetch the return and its allocation line
-    let stock_return = stock_returns::Entity::find_by_id(return_id)
+    // 1. Read relationships unlocked to learn the batch/ownership, then lock
+    // in deterministic order: batch -> stock_return -> allocation_line ->
+    // inventory -> lot, re-reading the return under lock.
+    let initial_return = stock_returns::Entity::find_by_id(return_id)
         .one(txn)
         .await
         .map_err(|e| format!("Failed to fetch stock return: {}", e))?
         .ok_or_else(|| format!("Stock return {} not found", return_id))?;
 
-    let allocation_line =
-        batch_allocation_lines::Entity::find_by_id(stock_return.allocation_line_id)
+    let initial_line =
+        batch_allocation_lines::Entity::find_by_id(initial_return.allocation_line_id)
             .one(txn)
             .await
             .map_err(|e| format!("Failed to fetch allocation line: {}", e))?
             .ok_or_else(|| {
                 format!(
                     "Allocation line {} not found",
-                    stock_return.allocation_line_id
+                    initial_return.allocation_line_id
                 )
             })?;
 
-    let receipt = stock_receipts::Entity::find_by_id(allocation_line.lot_id)
+    let allocation = batch_allocations::Entity::find_by_id(initial_line.allocation_id)
         .one(txn)
         .await
-        .map_err(|e| format!("Failed to fetch stock receipt: {}", e))?
-        .ok_or_else(|| format!("Stock receipt {} not found", allocation_line.lot_id))?;
+        .map_err(|e| format!("Failed to fetch allocation: {}", e))?
+        .ok_or_else(|| format!("Allocation {} not found", initial_line.allocation_id))?;
 
-    let item_code = receipt.item_code.clone();
+    let requirement = entity::batch_requirements::Entity::find()
+        .filter(entity::batch_requirements::Column::RequirementId.eq(allocation.requirement_id))
+        .one(txn)
+        .await
+        .map_err(|e| format!("Failed to fetch requirement: {}", e))?
+        .ok_or_else(|| {
+            format!(
+                "Requirement not found for allocation {}",
+                allocation.allocation_id
+            )
+        })?;
 
-    // 2. Reverse the ledger entries posted for this return
-    let entries = ledger_entries::Entity::find()
+    let owning_batch_id = requirement.batch_id;
+    if let Some(line_batch_id) = initial_line.batch_id {
+        if line_batch_id != owning_batch_id {
+            return Err(format!(
+                "Allocation line {} batch {} disagrees with requirement batch {}",
+                initial_line.allocation_line_id, line_batch_id, owning_batch_id
+            ));
+        }
+    }
+    if initial_return.batch_id != owning_batch_id {
+        return Err(format!(
+            "Stock return {} batch {} disagrees with requirement batch {}",
+            return_id, initial_return.batch_id, owning_batch_id
+        ));
+    }
+
+    let item_code = requirement.item_code.clone();
+    let item = items::Entity::find_by_id(item_code.clone())
+        .one(txn)
+        .await
+        .map_err(|e| format!("Failed to fetch item: {}", e))?
+        .ok_or_else(|| format!("Item {} not found", item_code))?;
+    let is_chicks = item.item_category == ItemCategory::Chicks;
+
+    if is_chicks {
+        lock_reconciled_batch(txn, owning_batch_id)
+            .await
+            .map_err(|e| e.to_string())?;
+    } else {
+        lock_batch_row(txn, owning_batch_id)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+
+    // Re-read the return under row lock so two concurrent deletions cannot both
+    // reverse the same return.
+    let return_query = stock_returns::Entity::find_by_id(return_id);
+    let stock_return = if txn.get_database_backend() == DbBackend::Postgres {
+        return_query.lock_exclusive().one(txn).await
+    } else {
+        return_query.one(txn).await
+    }
+    .map_err(|e| format!("Failed to lock stock return: {}", e))?
+    .ok_or_else(|| format!("Stock return {} not found", return_id))?;
+    if stock_return.batch_id != owning_batch_id {
+        return Err(format!(
+            "Stock return {} batch changed while deleting",
+            return_id
+        ));
+    }
+
+    let line_query = batch_allocation_lines::Entity::find_by_id(stock_return.allocation_line_id);
+    let allocation_line = if txn.get_database_backend() == DbBackend::Postgres {
+        line_query.lock_exclusive().one(txn).await
+    } else {
+        line_query.one(txn).await
+    }
+    .map_err(|e| format!("Failed to lock allocation line: {}", e))?
+    .ok_or_else(|| {
+        format!(
+            "Allocation line {} not found",
+            stock_return.allocation_line_id
+        )
+    })?;
+    if allocation_line.allocation_id != allocation.allocation_id {
+        return Err("Allocation line changed while deleting stock return".to_string());
+    }
+    if let Some(line_batch_id) = allocation_line.batch_id {
+        if line_batch_id != owning_batch_id {
+            return Err(format!(
+                "Allocation line {} batch {} disagrees with requirement batch {}",
+                allocation_line.allocation_line_id, line_batch_id, owning_batch_id
+            ));
+        }
+    }
+
+    // 3. Lock the shared inventory row and take the returned quantity back out.
+    let inv = lock_inventory_row(txn, &item_code)
+        .await
+        .map_err(|e| e.to_string())?;
+    let current = inv.current_qty;
+    if current < stock_return.return_qty {
+        return Err(format!(
+            "Inventory for {} has only {} but reversing return {} needs {}",
+            item_code, current, return_id, stock_return.return_qty
+        ));
+    }
+    let mut active_inv: inventory::ActiveModel = inv.into();
+    active_inv.current_qty = Set(current - stock_return.return_qty);
+    active_inv.last_updated = Set(chrono::Utc::now().into());
+    active_inv
+        .update(txn)
+        .await
+        .map_err(|e| format!("Failed to update inventory: {}", e))?;
+
+    // 4. Remove the movement logged for this return
+    inventory_movements::Entity::delete_many()
+        .filter(inventory_movements::Column::ReferenceId.eq(Some(return_id)))
+        .filter(inventory_movements::Column::MovementType.eq(MovementType::Adjustment))
+        .filter(inventory_movements::Column::ItemCode.eq(item_code.clone()))
+        .exec(txn)
+        .await
+        .map_err(|e| format!("Failed to delete inventory movement: {}", e))?;
+
+    // 5. Lock the lot and take the quantity back out of it.
+    let receipt = lock_stock_receipt_row(txn, allocation_line.lot_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let remaining_before = receipt.remaining_qty;
+    if remaining_before < stock_return.return_qty {
+        return Err(format!(
+            "Lot {} has only {} remaining but reversing return {} needs {}",
+            allocation_line.lot_id, remaining_before, return_id, stock_return.return_qty
+        ));
+    }
+    let mut receipt_active: stock_receipts::ActiveModel = receipt.into();
+    receipt_active.remaining_qty = Set(remaining_before - stock_return.return_qty);
+    receipt_active
+        .update(txn)
+        .await
+        .map_err(|e| format!("Failed to update stock receipt: {}", e))?;
+
+    // 6. Restore the batch birds exactly once when this return had a ledger
+    // movement. Legacy returns that predate reconciliation are already inside
+    // the verified opening count and are deliberately not adjusted again.
+    if is_chicks {
+        reverse_if_ledgered(
+            txn,
+            owning_batch_id,
+            "stock_returns",
+            return_id,
+            Some(actor_id),
+            chrono::Utc::now().date_naive(),
+            format!("Reversal of chicks stock return #{}", return_id),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+
+    // Lock accounts after inventory and lots, matching creation. Reverse the ledger entries posted for this return
+    let mut entries = ledger_entries::Entity::find()
         .filter(ledger_entries::Column::ReferenceTable.eq(Some("stock_returns".to_string())))
         .filter(ledger_entries::Column::ReferenceId.eq(Some(return_id)))
         .all(txn)
         .await
         .map_err(|e| format!("Failed to fetch ledger entries: {}", e))?;
 
+    entries.sort_by_key(|entry| entry.account_id);
     for entry in entries.iter() {
         if let Some(debit) = entry.debit {
             // reverse a previous debit by treating it as a credit
@@ -924,62 +1220,14 @@ async fn process_delete_stock_return(
         .await
         .map_err(|e| format!("Failed to delete ledger entries: {}", e))?;
 
-    // 3. Take the returned quantity back out of inventory
-    if let Some(inv) = inventory::Entity::find_by_id(item_code.clone())
-        .one(txn)
-        .await
-        .map_err(|e| format!("Failed to fetch inventory: {}", e))?
-    {
-        let current = inv.current_qty;
-        if current < stock_return.return_qty {
-            return Err(format!(
-                "Inventory for {} has only {} but reversing return {} needs {}",
-                item_code, current, return_id, stock_return.return_qty
-            ));
-        }
-        let mut active_inv: inventory::ActiveModel = inv.into();
-        active_inv.current_qty = Set(current - stock_return.return_qty);
-        active_inv.last_updated = Set(chrono::Utc::now().into());
-        active_inv
-            .update(txn)
-            .await
-            .map_err(|e| format!("Failed to update inventory: {}", e))?;
-    } else {
-        return Err(format!("No inventory record found for item {}", item_code));
-    }
-
-    // 4. Remove the movement logged for this return
-    inventory_movements::Entity::delete_many()
-        .filter(inventory_movements::Column::ReferenceId.eq(Some(return_id)))
-        .filter(inventory_movements::Column::MovementType.eq(MovementType::Adjustment))
-        .filter(inventory_movements::Column::ItemCode.eq(item_code.clone()))
-        .exec(txn)
-        .await
-        .map_err(|e| format!("Failed to delete inventory movement: {}", e))?;
-
-    // 5. Take the quantity back out of the restored lot
-    let remaining_before = receipt.remaining_qty;
-    if remaining_before < stock_return.return_qty {
-        return Err(format!(
-            "Lot {} has only {} remaining but reversing return {} needs {}",
-            allocation_line.lot_id, remaining_before, return_id, stock_return.return_qty
-        ));
-    }
-    let mut receipt_active: stock_receipts::ActiveModel = receipt.into();
-    receipt_active.remaining_qty = Set(remaining_before - stock_return.return_qty);
-    receipt_active
-        .update(txn)
-        .await
-        .map_err(|e| format!("Failed to update stock receipt: {}", e))?;
-
-    // 6. Delete the return record
+    // 7. Delete the return record
     stock_returns::Entity::delete_by_id(return_id)
         .exec(txn)
         .await
         .map_err(|e| format!("Failed to delete stock return: {}", e))?;
 
-    // 7. Keep the batch closure summary in step with the reversal
-    refresh_batch_closure_summary(stock_return.batch_id, txn).await?;
+    // 8. Keep the batch closure summary in step with the reversal
+    refresh_batch_closure_summary(owning_batch_id, txn).await?;
 
     Ok(format!(
         "Stock return {} reversed successfully. Inventory, lot, ledger and batch summary restored.",

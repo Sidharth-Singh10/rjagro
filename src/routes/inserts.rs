@@ -23,10 +23,11 @@ use crate::{
     auth::middleware::{require_roles_middleware, RequireRoles},
     handlers::{
         inserts::{
-            create_batch_allocation, create_batch_requirement, create_bird_count_history,
-            create_bird_sell_history, create_farmer, create_item, create_ledger_account,
-            create_production_line, create_supplier, create_trader,
+            create_batch_allocation, create_batch_requirement, create_bird_sell_history,
+            create_farmer, create_item, create_ledger_account, create_production_line,
+            create_supplier, create_trader,
         },
+        bird_count_history::create_bird_count_history,
         purchases::create_purchase,
         purchase_orders::create_purchase_order,
     },
@@ -48,21 +49,33 @@ pub fn insert_routes() -> Router<DatabaseConnection> {
         .route("/purchases", post(create_purchase))
         .route("/purchase_orders", post(create_purchase_order))
         .route("/items", post(create_item))
-        .route("/batches", post(create_batch))
-        .route("/batch_requirements", post(create_batch_requirement))
-        .route("/batch_allocations", post(create_batch_allocation))
         .route("/farmers", post(create_farmer))
         .route("/traders", post(create_trader))
         .route("/suppliers", post(create_supplier))
-        .route("/bird_count_history", post(create_bird_count_history))
-        .route("/bird_sell_history", post(create_bird_sell_history))
         .route("/farmer_commission", post(create_farmer_commission))
         .route("/supplier_payment", post(create_supplier_payment))
         .route("/trader_payment", post(create_trader_payment))
         .route("/loan", post(create_loan))
         .route("/loan_payment", post(create_loan_payment))
         .route("/other_expenses", post(create_other_expense))
+        .merge(bird_batch_routes())
         .merge(farm_live_routes())
+}
+
+/// Bird-count / batch-stock mutation endpoints: Admin + Supervisor only.
+/// Kept in its own role-wrapped router so Trader roles cannot reach them even
+/// though the legacy route groups above are not all role-scoped yet.
+fn bird_batch_routes() -> Router<DatabaseConnection> {
+    Router::new()
+        .route("/batches", post(create_batch))
+        .route("/batch_requirements", post(create_batch_requirement))
+        .route("/batch_allocations", post(create_batch_allocation))
+        .route("/bird_count_history", post(create_bird_count_history))
+        .route("/bird_sell_history", post(create_bird_sell_history))
+        .layer(from_fn_with_state(
+            RequireRoles::new(&[UserRole::Admin, UserRole::Supervisor]),
+            require_roles_middleware,
+        ))
 }
 
 /// Farm & live-selling batch write endpoints (Admin + Supervisor).

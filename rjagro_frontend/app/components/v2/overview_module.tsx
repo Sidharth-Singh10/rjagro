@@ -11,6 +11,7 @@ import { fetchLedgerAccounts } from '@/app/api/ledger_accounts';
 import { fetchBatchSales, fetchBatchSalesByBatchId } from '@/app/api/batch_sales';
 import { fetchPurchases } from '@/app/api/purchases';
 import { fetchBatches, fetchBatchClosures } from '@/app/api/batches';
+import { fetchBirdCountHistory } from '@/app/api/bird_count_history';
 import { fetchLoans } from '@/app/api/loans';
 import { fetchInventory } from '@/app/api/inventory';
 import { fetchItems } from '@/app/api/items';
@@ -125,6 +126,9 @@ const OverviewModule = () => {
     });
     const { data: batchSales = [] } = useQuery({
         queryKey: ['batch_sales'], queryFn: fetchBatchSales, staleTime: STALE,
+    });
+    const { data: birdCountHistory = [] } = useQuery({
+        queryKey: ['bird_count_history'], queryFn: fetchBirdCountHistory, staleTime: STALE,
     });
     const { data: purchases = [] } = useQuery({
         queryKey: ['purchases'], queryFn: fetchPurchases, staleTime: STALE,
@@ -416,13 +420,19 @@ const OverviewModule = () => {
             : 0;
 
         const activeBatches = batches.filter(b => b.status === 'Open');
-        let totalBirds = 0, totalInitial = 0;
+        const deathsByBatchForMortality: Record<number, number> = {};
+        birdCountHistory.forEach(row => {
+            deathsByBatchForMortality[row.batch_id] =
+                (deathsByBatchForMortality[row.batch_id] ?? 0) + n(row.deaths);
+        });
+        let totalDeaths = 0, totalInitial = 0, totalBirds = 0;
         for (const b of activeBatches) {
-            totalBirds += n(b.current_bird_count);
+            totalDeaths += deathsByBatchForMortality[b.batch_id] ?? 0;
             totalInitial += n(b.initial_bird_count);
+            totalBirds += n(b.current_bird_count);
         }
         const overallMortality = totalInitial > 0
-            ? ((totalInitial - totalBirds) / totalInitial) * 100
+            ? (totalDeaths / totalInitial) * 100
             : 0;
 
         let outstandingLoanBalance = 0;
@@ -459,7 +469,7 @@ const OverviewModule = () => {
             activeLoanCount: loans.filter(l => l.status === 'Active').length,
             avgRevenuePerBird,
         };
-    }, [ledgerAccounts, batchSales, batches, loans, batchClosures]);
+    }, [ledgerAccounts, batchSales, batches, birdCountHistory, loans, batchClosures]);
 
     // ── Financial month metrics (net profit, cash flow, working capital) ──
     const financials = useMemo(() => {
@@ -882,26 +892,25 @@ const OverviewModule = () => {
             .filter(row => row.birds > 0);
     }, [batchSales, batchClosures, farmerNameByBatch]);
 
-    // ── Mortality rate per active batch ───────────────────────────────
+    // ── Mortality rate per active batch (recorded history deaths) ─────
     const mortalityData = useMemo(() => {
-        const soldPerBatch: Record<number, number> = {};
-        batchSales.forEach(s => {
-            soldPerBatch[s.batch_id] = (soldPerBatch[s.batch_id] ?? 0) + n(s.quantity);
+        const deathsByBatch: Record<number, number> = {};
+        birdCountHistory.forEach(row => {
+            deathsByBatch[row.batch_id] = (deathsByBatch[row.batch_id] ?? 0) + n(row.deaths);
         });
 
         return batches
             .filter(b => b.status === 'Open')
             .map(b => {
-                const sold = soldPerBatch[b.batch_id] ?? 0;
-                const deaths = n(b.initial_bird_count) - n(b.current_bird_count) - sold;
+                const deaths = deathsByBatch[b.batch_id] ?? 0;
                 const pct = n(b.initial_bird_count) > 0
-                    ? Math.max(0, (deaths / n(b.initial_bird_count)) * 100)
+                    ? (deaths / n(b.initial_bird_count)) * 100
                     : 0;
                 return { label: `Batch ${b.batch_id}`, mortalityPct: parseFloat(pct.toFixed(2)) };
             })
             .sort((a, b) => b.mortalityPct - a.mortalityPct)
             .slice(0, 10);
-    }, [batches, batchSales]);
+    }, [batches, birdCountHistory]);
 
     // ── FCR detail modal ──────────────────────────────────────────────
     const [selectedFCR, setSelectedFCR] = useState<FCRData | null>(null);
