@@ -1,8 +1,15 @@
-use chrono::NaiveDate;
+use crate::consts::round_money;
+use chrono::{NaiveDate, Utc};
 use entity::sea_orm_active_enums::{LedgerEntryType, OrderStatus, PaymentMode, UserRole};
-use entity::{app_traders, orders, trader_ledger_entries};
+use entity::{app_traders, orders, trader_ledger_entries, traders};
 use sea_orm::prelude::Decimal;
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
+    QueryFilter, Set, TransactionTrait,
+};
+use uuid::Uuid;
+
+use crate::handlers::traders::{insert_trader_payment_record, post_trader_payment_journal};
 
 use crate::models::{
     CreateTraderPaymentPayload, LedgerEntryView, LedgerStatementQuery, TraderLedgerResponse,
@@ -78,56 +85,127 @@ pub async fn trader_statement_handler(
 pub async fn create_trader_payment_handler(
     State(db): State<DatabaseConnection>,
     Path(trader_id): Path<i32>,
+    Extension(sub): Extension<String>,
     Extension(role): Extension<UserRole>,
     Json(payload): Json<CreateTraderPaymentPayload>,
 ) -> Result<Json<LedgerEntryView>, StatusCode> {
-    // Deny forbidden writes before any database access.
+    // Deny forbidden writes before any database access (or subject parsing).
     authorize_payment_write(&role)?;
-
-    let trader_exists = app_traders::Entity::find_by_id(trader_id)
-        .one(&db)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .is_some();
-    if !trader_exists {
-        return Err(StatusCode::NOT_FOUND);
-    }
+    let actor_id = sub.parse::<i32>().map_err(|_| StatusCode::UNAUTHORIZED)?;
 
     if payload.amount <= Decimal::ZERO {
         return Err(StatusCode::BAD_REQUEST);
     }
+    // Receipts, journals and account balances all use 2-decimal money precision.
+    let amount = round_money(payload.amount);
+    if amount <= Decimal::ZERO {
+        return Err(StatusCode::BAD_REQUEST);
+    }
 
-    let mode = match payload.payment_mode.to_lowercase().as_str() {
-        "cash" => PaymentMode::Cash,
-        "bank" => PaymentMode::Bank,
+    let (mode, mode_text) = match payload.payment_mode.to_lowercase().as_str() {
+        "cash" => (PaymentMode::Cash, "cash"),
+        "bank" => (PaymentMode::Bank, "bank"),
         _ => return Err(StatusCode::BAD_REQUEST),
     };
+
+    let txn = db
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    match post_app_ledger_payment(&txn, trader_id, actor_id, &payload, amount, mode, mode_text)
+        .await
+    {
+        Ok(view) => {
+            txn.commit()
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            Ok(Json(view))
+        }
+        Err(status) => {
+            let _ = txn.rollback().await;
+            Err(status)
+        }
+    }
+}
+
+async fn post_app_ledger_payment(
+    txn: &DatabaseTransaction,
+    trader_id: i32,
+    actor_id: i32,
+    payload: &CreateTraderPaymentPayload,
+    amount: Decimal,
+    mode: PaymentMode,
+    mode_text: &str,
+) -> Result<LedgerEntryView, StatusCode> {
+    let app_trader = app_traders::Entity::find_by_id(trader_id)
+        .one(txn)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+
+    let legacy_trader_id = app_trader.linked_trader_id.ok_or(StatusCode::BAD_REQUEST)?;
+    if traders::Entity::find_by_id(legacy_trader_id)
+        .one(txn)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .is_none()
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
 
     let entry = trader_ledger_entries::ActiveModel {
         trader_id: Set(trader_id),
         order_id: Set(None),
         entry_type: Set(LedgerEntryType::Payment),
-        amount: Set(payload.amount),
+        amount: Set(amount),
         payment_mode: Set(Some(mode)),
-        screenshot_url: Set(payload.screenshot_url),
+        screenshot_url: Set(payload.screenshot_url.clone()),
         ..Default::default()
-    };
+    }
+    .insert(txn)
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let inserted = entry
-        .insert(&db)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let receipt_link = format!("app-ledger-{}", entry.id);
+    let payment_date = Utc::now().date_naive();
+    let txn_group_id = Uuid::new_v4();
 
-    Ok(Json(LedgerEntryView {
-        id: Some(inserted.id),
+    let receipt = insert_trader_payment_record(
+        txn,
+        legacy_trader_id,
+        amount,
+        payment_date,
+        Some(mode_text.to_string()),
+        Some(receipt_link.clone()),
+        Some(format!("App ledger payment #{}", entry.id)),
+        Some(actor_id),
+        txn_group_id,
+    )
+    .await?;
+
+    post_trader_payment_journal(
+        txn,
+        legacy_trader_id,
+        amount,
+        payment_date,
+        receipt.payment_id,
+        txn_group_id,
+        Some(receipt_link),
+        actor_id,
+    )
+    .await?;
+
+    Ok(LedgerEntryView {
+        id: Some(entry.id),
         order_id: None,
         inquiry_number: None,
         entry_type: "payment".to_string(),
-        amount: inserted.amount,
-        payment_mode: Some(payment_mode_str(inserted.payment_mode)),
-        screenshot_url: inserted.screenshot_url,
-        created_at: inserted.created_at,
-    }))
+        amount: entry.amount,
+        payment_mode: Some(mode_text.to_string()),
+        screenshot_url: entry.screenshot_url,
+        created_at: entry.created_at,
+    })
 }
 
 /// Debits are derived from CONFIRMED orders; payments come from the
@@ -289,6 +367,7 @@ mod tests {
         let result = create_trader_payment_handler(
             State(db),
             Path(7),
+            Extension("7".to_string()),
             Extension(UserRole::Trader),
             Json(payment_payload()),
         )
@@ -303,12 +382,41 @@ mod tests {
             let result = create_trader_payment_handler(
                 State(db),
                 Path(7),
+                Extension("42".to_string()),
                 Extension(role),
                 Json(payment_payload()),
             )
             .await;
-            // Authorization passes; the unreachable DB then fails the existence lookup.
+            // Authorization passes; the unreachable DB then fails to start the transaction.
             assert_eq!(result.map(|_| ()), Err(StatusCode::INTERNAL_SERVER_ERROR));
         }
+    }
+
+    #[tokio::test]
+    async fn trader_denial_wins_before_subject_parsing_and_database_access() {
+        let db = unreachable_lazy_db().await;
+        let result = create_trader_payment_handler(
+            State(db),
+            Path(7),
+            Extension("not-a-user-id".to_string()),
+            Extension(UserRole::Trader),
+            Json(payment_payload()),
+        )
+        .await;
+        assert_eq!(result.map(|_| ()), Err(StatusCode::FORBIDDEN));
+    }
+
+    #[tokio::test]
+    async fn staff_payment_requires_numeric_authenticated_subject_before_database() {
+        let db = unreachable_lazy_db().await;
+        let result = create_trader_payment_handler(
+            State(db),
+            Path(7),
+            Extension("not-a-user-id".to_string()),
+            Extension(UserRole::Admin),
+            Json(payment_payload()),
+        )
+        .await;
+        assert_eq!(result.map(|_| ()), Err(StatusCode::UNAUTHORIZED));
     }
 }

@@ -24,3 +24,6 @@ pub mod trader_app;
 pub mod trader_ledger;
 pub mod traders;
 pub mod visibility;
+
+#[cfg(test)]
+mod credit_flow_tests;

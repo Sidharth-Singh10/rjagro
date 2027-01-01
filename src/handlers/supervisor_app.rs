@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::consts::round_money;
 use crate::handlers::batch_sales::{insert_batch_sales_ledger_entries, update_batch_financials};
 use crate::handlers::trader_app::{build_order_response, build_order_responses, order_status_str, parse_order_status};
 use crate::models::{
@@ -17,8 +18,8 @@ use entity::sea_orm_active_enums::{BatchStatus, OrderStatus, PaymentType};
 use entity::{app_traders, audit_log, batch_sales, batches, farms, orders};
 use sea_orm::prelude::Decimal;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
+    EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, Set, TransactionTrait,
 };
 
 fn parse_batch_status(raw: &str) -> Option<BatchStatus> {
@@ -306,12 +307,35 @@ pub async fn close_order_handler(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let total_amount = payload.actual_weight * payload.entry_rate;
-
     let txn = db
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let updated = match apply_close_order(&txn, &order, &payload, actor_id).await {
+        Ok(updated) => updated,
+        Err(status) => {
+            let _ = txn.rollback().await;
+            return Err(status);
+        }
+    };
+
+    txn.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    build_order_response(&db, updated).await
+}
+
+async fn apply_close_order(
+    txn: &DatabaseTransaction,
+    order: &orders::Model,
+    payload: &CloseOrderPayload,
+    actor_id: i32,
+) -> Result<orders::Model, StatusCode> {
+    // Money is stored with 2-decimal precision in orders, receipts, journals and
+    // account balances; round once and reuse the same amount everywhere.
+    let total_amount = round_money(payload.actual_weight * payload.entry_rate);
 
     let mut active: orders::ActiveModel = order.clone().into();
     active.actual_weight = Set(Some(payload.actual_weight));
@@ -321,13 +345,13 @@ pub async fn close_order_handler(
     active.status = Set(OrderStatus::Confirmed);
     active.confirmed_at = Set(Some(Utc::now().into()));
     let updated = active
-        .update(&txn)
+        .update(txn)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     write_audit(
-        &txn,
-        order_id,
+        txn,
+        order.order_id,
         actor_id,
         "rate_set",
         Some("entry_rate"),
@@ -336,8 +360,8 @@ pub async fn close_order_handler(
     )
     .await?;
     write_audit(
-        &txn,
-        order_id,
+        txn,
+        order.order_id,
         actor_id,
         "order_closed",
         Some("status"),
@@ -346,16 +370,15 @@ pub async fn close_order_handler(
     )
     .await?;
 
-    // Append a row to batch_sales for this closed order.
+    // Append a row to batch_sales for this closed order. Every supervisor close
+    // is a credit sale: Dr receivable 110 / Cr revenue 108, never cash.
     let app_trader = app_traders::Entity::find_by_id(order.trader_id)
-        .one(&txn)
+        .one(txn)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let legacy_trader_id = app_trader
-        .linked_trader_id
-        .ok_or(StatusCode::BAD_REQUEST)?;
+    let legacy_trader_id = app_trader.linked_trader_id.ok_or(StatusCode::BAD_REQUEST)?;
 
     let avg_weight = payload.actual_weight / Decimal::from(payload.actual_birds);
 
@@ -363,27 +386,30 @@ pub async fn close_order_handler(
         item_code: Set("DC101".to_string()),
         batch_id: Set(order.batch_id),
         trader_id: Set(legacy_trader_id),
+        app_trader_id: Set(Some(order.trader_id)),
         avg_weight: Set(avg_weight),
         rate: Set(payload.entry_rate),
         quantity: Set(Decimal::from(payload.actual_birds)),
         value: Set(total_amount),
-        payment_type: Set(PaymentType::Cash),
+        payment_type: Set(PaymentType::Receivable),
         sale_date: Set(Utc::now().date_naive()),
         ..Default::default()
     };
 
     let inserted_sale = new_sale
-        .insert(&txn)
+        .insert(txn)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    // Replicate create_batch_sale side effects: ledger entries + closure summary.
-    insert_batch_sales_ledger_entries(&txn, &inserted_sale, actor_id)
+    // Reuse the batch-sale helper: posts Dr 110 / Cr 108 and updates balances.
+    // The trader's due is derived once from this CONFIRMED order; do not insert
+    // a manual trader_ledger_entries debit here or it would double-charge.
+    insert_batch_sales_ledger_entries(txn, &inserted_sale, actor_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     update_batch_financials(
-        &txn,
+        txn,
         order.batch_id,
         total_amount,
         Decimal::from(payload.actual_birds),
@@ -391,11 +417,7 @@ pub async fn close_order_handler(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    txn.commit()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    build_order_response(&db, updated).await
+    Ok(updated)
 }
 
 /// POST /supervisor/orders/{id}/reject

@@ -14,7 +14,7 @@ use sea_orm::ActiveModelTrait;
 use sea_orm::ColumnTrait;
 use sea_orm::EntityTrait;
 use sea_orm::TransactionTrait;
-use sea_orm::{prelude::Decimal, QueryFilter};
+use sea_orm::{prelude::Decimal, QueryFilter, QuerySelect};
 use sea_orm::{ActiveValue::Set, DatabaseConnection};
 use uuid::Uuid;
 
@@ -255,8 +255,9 @@ pub async fn update_account_balance<C: TransactionTrait + sea_orm::ConnectionTra
     amount: Option<Decimal>,
     is_debit: bool, // true = debit, false = credit
 ) -> Result<(), StatusCode> {
-    // 1. Fetch account
+    // 1. Fetch and lock the account row so concurrent postings cannot lose an update.
     if let Some(account) = ledger_accounts::Entity::find_by_id(account_id)
+        .lock_exclusive()
         .one(txn)
         .await
         .map_err(internal_error("fetch ledger account"))?

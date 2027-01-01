@@ -20,6 +20,11 @@ pub async fn create_trader_payment(
     State(db): State<DatabaseConnection>,
     Json(payload): Json<CreateTraderPayment>,
 ) -> Result<Json<trader_payments::Model>, StatusCode> {
+    // NOTE: legacy web receipts are intentionally not mirrored into
+    // `trader_ledger_entries`. Linked app traders can also have pre-cutover
+    // legacy debt, and a legacy receipt has no allocation link to distinguish
+    // which debt it settles. See TRADER_CREDIT_COLLECTIONS.md before changing
+    // this path.
     let txn = db
         .begin()
         .await
@@ -27,9 +32,30 @@ pub async fn create_trader_payment(
 
     let txn_group_id = Uuid::new_v4();
 
-    let payment = insert_payment_record(&txn, &payload, txn_group_id).await?;
+    let payment = insert_trader_payment_record(
+        &txn,
+        payload.trader_id,
+        payload.amount,
+        payload.payment_date,
+        payload.payment_mode.clone(),
+        payload.reference_number.clone(),
+        payload.notes.clone(),
+        None,
+        txn_group_id,
+    )
+    .await?;
 
-    process_payment_ledger(&txn, &payload, payment.payment_id, txn_group_id).await?;
+    post_trader_payment_journal(
+        &txn,
+        payload.trader_id,
+        payload.amount,
+        payload.payment_date,
+        payment.payment_id,
+        txn_group_id,
+        payload.reference_number.clone(),
+        payload.created_by,
+    )
+    .await?;
 
     txn.commit()
         .await
@@ -38,18 +64,27 @@ pub async fn create_trader_payment(
     Ok(Json(payment))
 }
 
-async fn insert_payment_record<C: TransactionTrait + sea_orm::ConnectionTrait>(
+/// Insert the legacy receipt row (`trader_payments`) used by both the web route
+/// and app-ledger collections.
+pub(crate) async fn insert_trader_payment_record<C: TransactionTrait + sea_orm::ConnectionTrait>(
     txn: &C,
-    payload: &CreateTraderPayment,
+    trader_id: i32,
+    amount: sea_orm::prelude::Decimal,
+    payment_date: chrono::NaiveDate,
+    payment_mode: Option<String>,
+    reference_number: Option<String>,
+    notes: Option<String>,
+    created_by: Option<i32>,
     txn_group_id: Uuid,
 ) -> Result<trader_payments::Model, StatusCode> {
     let new_payment = trader_payments::ActiveModel {
-        trader_id: Set(payload.trader_id),
-        amount: Set(payload.amount),
-        payment_date: Set(payload.payment_date),
-        payment_mode: Set(payload.payment_mode.clone()),
-        reference_number: Set(payload.reference_number.clone()),
-        notes: Set(payload.notes.clone()),
+        trader_id: Set(trader_id),
+        amount: Set(amount),
+        payment_date: Set(payment_date),
+        payment_mode: Set(payment_mode),
+        reference_number: Set(reference_number),
+        notes: Set(notes),
+        created_by: Set(created_by),
         txn_group_id: Set(Some(txn_group_id)),
         created_at: Set(Utc::now().into()),
         ..Default::default()
@@ -61,29 +96,33 @@ async fn insert_payment_record<C: TransactionTrait + sea_orm::ConnectionTrait>(
         .map_err(internal_error("insert trader payment"))
 }
 
-async fn process_payment_ledger<C: TransactionTrait + sea_orm::ConnectionTrait>(
+/// Post one balanced collection journal (Dr pooled 101 / Cr receivable 110) and
+/// update both account balances. Cash and bank both use the existing pooled 101
+/// account; the channel is preserved on the receipt rows.
+pub(crate) async fn post_trader_payment_journal<C: TransactionTrait + sea_orm::ConnectionTrait>(
     txn: &C,
-    payload: &CreateTraderPayment,
+    trader_id: i32,
+    amount: sea_orm::prelude::Decimal,
+    payment_date: chrono::NaiveDate,
     payment_id: i32,
     txn_group_id: Uuid,
+    reference_number: Option<String>,
+    created_by: i32,
 ) -> Result<(), StatusCode> {
-    let amount = payload.amount;
     let receivable_account_id = RECEIVABLE_ACCOUNT_ID;
-    let bank_acct_id = CASH_ACCOUNT_ID;
+    let cash_account_id = CASH_ACCOUNT_ID;
 
     let receivable_entry = ledger_entries::ActiveModel {
         account_id: Set(receivable_account_id),
         debit: Set(None),
         credit: Set(Some(amount)),
-        txn_date: Set(payload.payment_date),
+        txn_date: Set(payment_date),
         reference_table: Set(Some("trader_payments".into())),
         reference_id: Set(Some(payment_id)),
-        narration: Set(Some(
-            format!("Received from Trader #{}", payload.trader_id,),
-        )),
+        narration: Set(Some(format!("Received from Trader #{}", trader_id))),
         txn_group_id: Set(txn_group_id),
         created_at: Set(Utc::now().into()),
-        created_by: Set(Some(payload.created_by)),
+        created_by: Set(Some(created_by)),
         ..Default::default()
     };
 
@@ -92,30 +131,28 @@ async fn process_payment_ledger<C: TransactionTrait + sea_orm::ConnectionTrait>(
         .await
         .map_err(internal_error("insert ledger receivable"))?;
 
-    let credit_entry = ledger_entries::ActiveModel {
-        account_id: Set(bank_acct_id),
+    let cash_entry = ledger_entries::ActiveModel {
+        account_id: Set(cash_account_id),
         credit: Set(None),
         debit: Set(Some(amount)),
-        txn_date: Set(payload.payment_date),
+        txn_date: Set(payment_date),
         reference_table: Set(Some("trader_payments".into())),
         reference_id: Set(Some(payment_id)),
-        narration: Set(Some(format!("Payment Ref: {:?}", payload.reference_number))),
+        narration: Set(Some(format!("Payment Ref: {:?}", reference_number))),
         txn_group_id: Set(txn_group_id),
         created_at: Set(Utc::now().into()),
-        created_by: Set(Some(payload.created_by)),
+        created_by: Set(Some(created_by)),
         ..Default::default()
     };
 
-    credit_entry
+    cash_entry
         .insert(txn)
         .await
         .map_err(internal_error("insert ledger credit"))?;
 
-    // 1. Crediting the receivable account decreases the asset
+    // Crediting receivable decreases the asset; debiting pooled cash increases it.
     update_account_balance(txn, receivable_account_id, Some(amount), false).await?;
-
-    // 2. Credit the Bank Account (Asset) -> Asset DECREASES
-    update_account_balance(txn, bank_acct_id, Some(amount), true).await?;
+    update_account_balance(txn, cash_account_id, Some(amount), true).await?;
 
     Ok(())
 }
