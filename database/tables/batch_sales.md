@@ -85,11 +85,21 @@ row → paired `ledger_entries` (debit receivables, credit bird-sales) → batch
 closure revenue. Trader payments later reduce the outstanding balance through
 `trader_payments`.
 
+Supervisor order closure sets the nullable `order_id` link to the closed order
+(`batch_sales_order_id_additions.sql`, backfilled nowhere). Direct sales and
+historic sales keep `order_id = NULL`; a partial unique index allows any number
+of NULLs but only one sale per non-null order id.
+
 ## Important Invariants
 
 - `value = avg_weight × rate`.
 - `sale_date` defaults to `2026-01-01`; use `created_at` for real timing.
 - Closure revenue equals the sum of sales per batch (INV-3).
+- `order_id` is set only on supervisor order close, is unique when non-null,
+  and references `orders(order_id)`.
+- `order_id` was added after the 2026-09-18 schema snapshot; run
+  `./db-knowledge sync` after applying the migration to refresh the generated
+  schema block above.
 
 ## Common Queries
 

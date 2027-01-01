@@ -135,8 +135,11 @@ CREATE TABLE batch_sales (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     payment_type TEXT NOT NULL,
     sale_date TEXT NOT NULL,
-    app_trader_id INTEGER
+    app_trader_id INTEGER,
+    order_id INTEGER
 );
+CREATE UNIQUE INDEX uq_batch_sales_order_id
+    ON batch_sales(order_id) WHERE order_id IS NOT NULL;
 CREATE TABLE batch_closure_summary (
     id INTEGER PRIMARY KEY,
     batch_id INTEGER NOT NULL,
@@ -270,6 +273,7 @@ async fn supervisor_close_posts_receivable_to_110_and_108_and_never_duplicates_d
     assert_eq!(sales[0].payment_type, PaymentType::Receivable);
     assert_eq!(sales[0].trader_id, 10);
     assert_eq!(sales[0].app_trader_id, Some(1));
+    assert_eq!(sales[0].order_id, Some(1));
     assert_eq!(sales[0].value, expected);
 
     let entries = ledger_entries::Entity::find().all(&db).await.unwrap();
@@ -313,7 +317,7 @@ async fn supervisor_close_posts_receivable_to_110_and_108_and_never_duplicates_d
     assert_eq!(ledger.balance, expected);
     assert_eq!(ledger.entries.len(), 1);
 
-    // A second sequential close must not post another sale or journal.
+    // A second sequential close is a status conflict (409), not a duplicate posting.
     let again = close_order_handler(
         State(db.clone()),
         Path(1),
@@ -325,13 +329,19 @@ async fn supervisor_close_posts_receivable_to_110_and_108_and_never_duplicates_d
         }),
     )
     .await;
-    assert!(again.is_err());
+    assert_eq!(
+        again.unwrap_err(),
+        axum::http::StatusCode::CONFLICT,
+        "closing an already CONFIRMED order must return 409"
+    );
     assert_eq!(batch_sales::Entity::find().all(&db).await.unwrap().len(), 1);
     assert_eq!(
         ledger_entries::Entity::find().all(&db).await.unwrap().len(),
         2
     );
     assert_eq!(balance(&db, 110).await, dec("12906.73"));
+    assert_eq!(balance(&db, 108).await, dec("14406.73"));
+    assert_eq!(balance(&db, 101).await, dec("1000.00"));
 }
 
 #[tokio::test]

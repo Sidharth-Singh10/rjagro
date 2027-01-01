@@ -25,6 +25,7 @@ use sea_orm::ColumnTrait;
 use sea_orm::DatabaseConnection;
 use sea_orm::EntityTrait;
 use sea_orm::QueryFilter;
+use sea_orm::QuerySelect;
 use sea_orm::TransactionTrait;
 use uuid::Uuid;
 
@@ -74,10 +75,7 @@ pub async fn create_batch_sale(
                 StatusCode::NOT_FOUND
             })?;
         let linked = app_trader.linked_trader_id.ok_or_else(|| {
-            eprintln!(
-                "App trader {} has no linked legacy trader",
-                app_trader_id
-            );
+            eprintln!("App trader {} has no linked legacy trader", app_trader_id);
             StatusCode::BAD_REQUEST
         })?;
         (linked, Some(app_trader_id))
@@ -90,6 +88,9 @@ pub async fn create_batch_sale(
         batch_id: Set(payload.batch_id),
         trader_id: Set(trader_id),
         app_trader_id: Set(app_trader_id),
+        // Direct sales are never linked to an order; only supervisor close
+        // writes batch_sales.order_id.
+        order_id: Set(None),
         avg_weight: Set(payload.avg_weight),
         rate: Set(payload.rate),
         quantity: Set(payload.quantity),
@@ -159,6 +160,7 @@ pub(crate) async fn update_batch_financials(
 ) -> Result<(), sea_orm::DbErr> {
     if let Some(batch) = batch_closure_summary::Entity::find()
         .filter(batch_closure_summary::Column::BatchId.eq(batch_id))
+        .lock_exclusive()
         .one(txn)
         .await?
     {
@@ -271,8 +273,9 @@ pub async fn delete_batch_sale(
         .await
         .map_err(internal_error("begin transaction"))?;
 
-    // Fetch sale
+    // Fetch and lock sale
     let sale = batch_sales::Entity::find_by_id(sale_id)
+        .lock_exclusive()
         .one(&txn)
         .await
         .map_err(internal_error("fetch batch sale"))?
@@ -283,12 +286,13 @@ pub async fn delete_batch_sale(
     let quantity = sale.quantity;
 
     // 1. Reverse ledger entries effects on account balances
-    let entries = ledger_entries::Entity::find()
+    let mut entries = ledger_entries::Entity::find()
         .filter(ledger_entries::Column::ReferenceTable.eq(Some("batch_sales".to_string())))
         .filter(ledger_entries::Column::ReferenceId.eq(Some(sale_id)))
         .all(&txn)
         .await
         .map_err(internal_error("fetch ledger entries"))?;
+    entries.sort_by_key(|entry| entry.account_id);
 
     for entry in entries.iter() {
         if let Some(debit) = entry.debit {
@@ -312,6 +316,7 @@ pub async fn delete_batch_sale(
     // 2. Revert batch financials
     if let Some(batch) = batch_closure_summary::Entity::find()
         .filter(batch_closure_summary::Column::BatchId.eq(batch_id))
+        .lock_exclusive()
         .one(&txn)
         .await
         .map_err(internal_error("fetch batch_closure_summary"))?

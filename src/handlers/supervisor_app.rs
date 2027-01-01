@@ -2,7 +2,12 @@ use std::collections::HashMap;
 
 use crate::consts::{has_at_most_two_decimals, round_money};
 use crate::handlers::batch_sales::{insert_batch_sales_ledger_entries, update_batch_financials};
-use crate::handlers::trader_app::{build_order_response, build_order_responses, order_status_str, parse_order_status};
+use crate::handlers::order_transitions::{
+    ensure_order_status, lock_order_for_transition, update_order_conditionally, BatchTransitionLock,
+};
+use crate::handlers::trader_app::{
+    build_order_response, build_order_responses, order_status_str, parse_order_status,
+};
 use crate::models::{
     AppTraderView, CloseOrderPayload, OrderResponse, PaginatedOrderResponses, RejectOrderPayload,
     SupervisorBatchResponse, SupervisorOrderQuery, SupervisorOrdersPageQuery, TraderOrderQuery,
@@ -150,6 +155,49 @@ pub async fn pending_orders_handler(
     Ok(Json(build_order_responses(&db, orders_list).await?))
 }
 
+async fn enter_weight_in_txn(
+    txn: &DatabaseTransaction,
+    order_id: i32,
+    actor_id: i32,
+    payload: &WeightPayload,
+) -> Result<orders::Model, StatusCode> {
+    let locked =
+        lock_order_for_transition(txn, order_id, None, BatchTransitionLock::Shared).await?;
+    ensure_order_status(&locked.order, &[OrderStatus::Pending])?;
+
+    let changes = orders::ActiveModel {
+        actual_weight: Set(Some(payload.actual_weight)),
+        actual_birds: Set(Some(payload.actual_birds)),
+        status: Set(OrderStatus::WeightEntered),
+        weight_entered_at: Set(Some(Utc::now().into())),
+        ..Default::default()
+    };
+    let updated = update_order_conditionally(txn, order_id, OrderStatus::Pending, changes).await?;
+
+    write_audit(
+        txn,
+        order_id,
+        actor_id,
+        "weight_entered",
+        Some("weight"),
+        None,
+        Some(&payload.actual_weight.to_string()),
+    )
+    .await?;
+    write_audit(
+        txn,
+        order_id,
+        actor_id,
+        "birds_entered",
+        Some("birds"),
+        None,
+        Some(&payload.actual_birds.to_string()),
+    )
+    .await?;
+
+    Ok(updated)
+}
+
 /// PATCH /supervisor/orders/{id}/weight
 pub async fn enter_weight_handler(
     State(db): State<DatabaseConnection>,
@@ -165,57 +213,63 @@ pub async fn enter_weight_handler(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let order = orders::Entity::find_by_id(order_id)
-        .one(&db)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-
-    if order.status != OrderStatus::Pending {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-
     let txn = db
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let mut active: orders::ActiveModel = order.clone().into();
-    active.actual_weight = Set(Some(payload.actual_weight));
-    active.actual_birds = Set(Some(payload.actual_birds));
-    active.status = Set(OrderStatus::WeightEntered);
-    active.weight_entered_at = Set(Some(Utc::now().into()));
-    let updated = active
-        .update(&txn)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    write_audit(
-        &txn,
-        order_id,
-        actor_id,
-        "weight_entered",
-        Some("weight"),
-        None,
-        Some(&payload.actual_weight.to_string()),
-    )
-    .await?;
-    write_audit(
-        &txn,
-        order_id,
-        actor_id,
-        "birds_entered",
-        Some("birds"),
-        None,
-        Some(&payload.actual_birds.to_string()),
-    )
-    .await?;
+    let updated = match enter_weight_in_txn(&txn, order_id, actor_id, &payload).await {
+        Ok(order) => order,
+        Err(status) => {
+            let _ = txn.rollback().await;
+            return Err(status);
+        }
+    };
 
     txn.commit()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
     build_order_response(&db, updated).await
+}
+
+async fn clear_weight_in_txn(
+    txn: &DatabaseTransaction,
+    order_id: i32,
+    actor_id: i32,
+) -> Result<orders::Model, StatusCode> {
+    let locked =
+        lock_order_for_transition(txn, order_id, None, BatchTransitionLock::Shared).await?;
+    ensure_order_status(&locked.order, &[OrderStatus::WeightEntered])?;
+    // Clearing returns the order to PENDING; a closed batch must never gain a
+    // pending order after its dedicated expiry has run.
+    if locked.batch.status == Some(BatchStatus::Closed) {
+        return Err(StatusCode::CONFLICT);
+    }
+
+    let old_weight = locked.order.actual_weight.map(|w| w.to_string());
+    let changes = orders::ActiveModel {
+        actual_weight: Set(None),
+        actual_birds: Set(None),
+        status: Set(OrderStatus::Pending),
+        weight_entered_at: Set(None),
+        ..Default::default()
+    };
+    let updated =
+        update_order_conditionally(txn, order_id, OrderStatus::WeightEntered, changes).await?;
+
+    write_audit(
+        txn,
+        order_id,
+        actor_id,
+        "weight_cleared",
+        Some("weight"),
+        old_weight.as_deref(),
+        None,
+    )
+    .await?;
+
+    Ok(updated)
 }
 
 /// DELETE /supervisor/orders/{id}/weight
@@ -226,43 +280,18 @@ pub async fn clear_weight_handler(
 ) -> Result<Json<OrderResponse>, StatusCode> {
     let actor_id = supervisor_id_from_sub(&sub)?;
 
-    let order = orders::Entity::find_by_id(order_id)
-        .one(&db)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-
-    if order.status != OrderStatus::WeightEntered {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-
-    let old_weight = order.actual_weight.map(|w| w.to_string());
-
     let txn = db
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let mut active: orders::ActiveModel = order.clone().into();
-    active.actual_weight = Set(None);
-    active.actual_birds = Set(None);
-    active.status = Set(OrderStatus::Pending);
-    active.weight_entered_at = Set(None);
-    let updated = active
-        .update(&txn)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    write_audit(
-        &txn,
-        order_id,
-        actor_id,
-        "weight_cleared",
-        Some("weight"),
-        old_weight.as_deref(),
-        None,
-    )
-    .await?;
+    let updated = match clear_weight_in_txn(&txn, order_id, actor_id).await {
+        Ok(order) => order,
+        Err(status) => {
+            let _ = txn.rollback().await;
+            return Err(status);
+        }
+    };
 
     txn.commit()
         .await
@@ -285,78 +314,38 @@ pub async fn confirm_queue_handler(
     Ok(Json(build_order_responses(&db, orders_list).await?))
 }
 
-/// PATCH /supervisor/orders/{id}/close
-pub async fn close_order_handler(
-    State(db): State<DatabaseConnection>,
-    Path(order_id): Path<i32>,
-    Extension(sub): Extension<String>,
-    Json(payload): Json<CloseOrderPayload>,
-) -> Result<Json<OrderResponse>, StatusCode> {
-    let actor_id = supervisor_id_from_sub(&sub)?;
-    if payload.actual_weight <= Decimal::ZERO
-        || payload.actual_birds <= 0
-        || payload.entry_rate < Decimal::ZERO
-        || !has_at_most_two_decimals(payload.actual_weight)
-        || !has_at_most_two_decimals(payload.entry_rate)
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-
-    let order = orders::Entity::find_by_id(order_id)
-        .one(&db)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-
-    if order.status != OrderStatus::WeightEntered {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-
-    let txn = db
-        .begin()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let updated = match apply_close_order(&txn, &order, &payload, actor_id).await {
-        Ok(updated) => updated,
-        Err(status) => {
-            let _ = txn.rollback().await;
-            return Err(status);
-        }
-    };
-
-    txn.commit()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    build_order_response(&db, updated).await
-}
-
-async fn apply_close_order(
+async fn close_order_in_txn(
     txn: &DatabaseTransaction,
-    order: &orders::Model,
-    payload: &CloseOrderPayload,
+    order_id: i32,
     actor_id: i32,
+    payload: &CloseOrderPayload,
 ) -> Result<orders::Model, StatusCode> {
+    // Close touches batch-level financial totals, so it holds the batch row
+    // exclusively; the batch is always locked before the order.
+    let locked =
+        lock_order_for_transition(txn, order_id, None, BatchTransitionLock::Exclusive).await?;
+    let order = locked.order;
+    ensure_order_status(&order, &[OrderStatus::WeightEntered])?;
+
     // Money is stored with 2-decimal precision in orders, receipts, journals and
     // account balances; round once and reuse the same amount everywhere.
     let total_amount = round_money(payload.actual_weight * payload.entry_rate);
 
-    let mut active: orders::ActiveModel = order.clone().into();
-    active.actual_weight = Set(Some(payload.actual_weight));
-    active.actual_birds = Set(Some(payload.actual_birds));
-    active.entry_rate = Set(Some(payload.entry_rate));
-    active.total_amount = Set(Some(total_amount));
-    active.status = Set(OrderStatus::Confirmed);
-    active.confirmed_at = Set(Some(Utc::now().into()));
-    let updated = active
-        .update(txn)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let changes = orders::ActiveModel {
+        actual_weight: Set(Some(payload.actual_weight)),
+        actual_birds: Set(Some(payload.actual_birds)),
+        entry_rate: Set(Some(payload.entry_rate)),
+        total_amount: Set(Some(total_amount)),
+        status: Set(OrderStatus::Confirmed),
+        confirmed_at: Set(Some(Utc::now().into())),
+        ..Default::default()
+    };
+    let updated =
+        update_order_conditionally(txn, order_id, OrderStatus::WeightEntered, changes).await?;
 
     write_audit(
         txn,
-        order.order_id,
+        order_id,
         actor_id,
         "rate_set",
         Some("entry_rate"),
@@ -366,7 +355,7 @@ async fn apply_close_order(
     .await?;
     write_audit(
         txn,
-        order.order_id,
+        order_id,
         actor_id,
         "order_closed",
         Some("status"),
@@ -392,6 +381,7 @@ async fn apply_close_order(
         batch_id: Set(order.batch_id),
         trader_id: Set(legacy_trader_id),
         app_trader_id: Set(Some(order.trader_id)),
+        order_id: Set(Some(order_id)),
         avg_weight: Set(avg_weight),
         rate: Set(payload.entry_rate),
         quantity: Set(Decimal::from(payload.actual_birds)),
@@ -425,6 +415,78 @@ async fn apply_close_order(
     Ok(updated)
 }
 
+/// PATCH /supervisor/orders/{id}/close
+pub async fn close_order_handler(
+    State(db): State<DatabaseConnection>,
+    Path(order_id): Path<i32>,
+    Extension(sub): Extension<String>,
+    Json(payload): Json<CloseOrderPayload>,
+) -> Result<Json<OrderResponse>, StatusCode> {
+    let actor_id = supervisor_id_from_sub(&sub)?;
+    if payload.actual_weight <= Decimal::ZERO
+        || payload.actual_birds <= 0
+        || payload.entry_rate < Decimal::ZERO
+        || !has_at_most_two_decimals(payload.actual_weight)
+        || !has_at_most_two_decimals(payload.entry_rate)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let txn = db
+        .begin()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let updated = match close_order_in_txn(&txn, order_id, actor_id, &payload).await {
+        Ok(order) => order,
+        Err(status) => {
+            let _ = txn.rollback().await;
+            return Err(status);
+        }
+    };
+
+    txn.commit()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    build_order_response(&db, updated).await
+}
+
+async fn reject_order_in_txn(
+    txn: &DatabaseTransaction,
+    order_id: i32,
+    actor_id: i32,
+    payload: &RejectOrderPayload,
+) -> Result<orders::Model, StatusCode> {
+    let locked =
+        lock_order_for_transition(txn, order_id, None, BatchTransitionLock::Shared).await?;
+    let order = locked.order;
+    ensure_order_status(&order, &[OrderStatus::Pending, OrderStatus::WeightEntered])?;
+
+    let old_status = order_status_str(order.status.clone());
+    let previous_status = order.status.clone();
+    let changes = orders::ActiveModel {
+        status: Set(OrderStatus::RejectedBySupervisor),
+        rejected_at: Set(Some(Utc::now().into())),
+        rejection_reason: Set(Some(payload.reason.clone())),
+        ..Default::default()
+    };
+    let updated = update_order_conditionally(txn, order_id, previous_status, changes).await?;
+
+    write_audit(
+        txn,
+        order_id,
+        actor_id,
+        "order_rejected",
+        Some("status"),
+        Some(&old_status),
+        Some(&order_status_str(OrderStatus::RejectedBySupervisor)),
+    )
+    .await?;
+
+    Ok(updated)
+}
+
 /// POST /supervisor/orders/{id}/reject
 pub async fn reject_order_handler(
     State(db): State<DatabaseConnection>,
@@ -437,42 +499,18 @@ pub async fn reject_order_handler(
         return Err(StatusCode::BAD_REQUEST);
     }
 
-    let order = orders::Entity::find_by_id(order_id)
-        .one(&db)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-
-    if order.status != OrderStatus::Pending && order.status != OrderStatus::WeightEntered {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-
-    let old_status = order_status_str(order.status.clone());
-
     let txn = db
         .begin()
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let mut active: orders::ActiveModel = order.clone().into();
-    active.status = Set(OrderStatus::RejectedBySupervisor);
-    active.rejected_at = Set(Some(Utc::now().into()));
-    active.rejection_reason = Set(Some(payload.reason.clone()));
-    let updated = active
-        .update(&txn)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    write_audit(
-        &txn,
-        order_id,
-        actor_id,
-        "order_rejected",
-        Some("status"),
-        Some(&old_status),
-        Some(&order_status_str(OrderStatus::RejectedBySupervisor)),
-    )
-    .await?;
+    let updated = match reject_order_in_txn(&txn, order_id, actor_id, &payload).await {
+        Ok(order) => order,
+        Err(status) => {
+            let _ = txn.rollback().await;
+            return Err(status);
+        }
+    };
 
     txn.commit()
         .await

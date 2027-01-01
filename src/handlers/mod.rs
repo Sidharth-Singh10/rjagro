@@ -14,6 +14,9 @@ pub mod inserts;
 pub mod loans;
 pub mod lot_valuation;
 pub mod metrics;
+#[cfg(test)]
+mod order_transition_tests;
+pub mod order_transitions;
 pub mod other_expenses;
 pub mod purchase_orders;
 pub mod purchases;

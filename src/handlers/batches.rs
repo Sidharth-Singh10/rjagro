@@ -1,4 +1,5 @@
 use crate::handlers::lot_valuation::relieve_lot;
+use crate::handlers::order_transitions::expire_pending_orders_for_batch;
 use crate::models::{ActivateBatchPayload, CreateBatch, CreateFarmBatch};
 use axum::{
     extract::{Extension, Path, State},
@@ -6,7 +7,6 @@ use axum::{
     Json,
 };
 use chrono::Utc;
-use entity::audit_log;
 use entity::batch_allocation_lines;
 use entity::batch_allocations;
 use entity::batch_requirements;
@@ -17,16 +17,15 @@ use entity::inventory_movements;
 use entity::items;
 use entity::ledger_accounts;
 use entity::ledger_entries;
-use entity::orders;
 use entity::production_lines;
 use entity::sea_orm_active_enums::BatchStatus;
 use entity::sea_orm_active_enums::ItemCategory;
 use entity::sea_orm_active_enums::MovementType;
-use entity::sea_orm_active_enums::OrderStatus;
 use entity::sea_orm_active_enums::RequirementStatus;
 use entity::stock_receipts;
 use num_traits::cast::ToPrimitive;
 use sea_orm::prelude::Decimal;
+use sea_orm::sea_query::{Condition, Expr};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait,
     QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
@@ -455,57 +454,73 @@ pub async fn close_batch_handler(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let batch = batches::Entity::find_by_id(batch_id)
+    // Serialize with booking creation (batch FOR SHARE) and all order
+    // transitions (batch first), then validate under the lock.
+    let batch = match batches::Entity::find_by_id(batch_id)
+        .lock_exclusive()
         .one(&txn)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
+    {
+        Ok(Some(batch)) => batch,
+        Ok(None) => {
+            let _ = txn.rollback().await;
+            return Err(StatusCode::NOT_FOUND);
+        }
+        Err(_) => {
+            let _ = txn.rollback().await;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
 
-    if batch.status.as_ref() == Some(&BatchStatus::Closed) {
-        return Err(StatusCode::BAD_REQUEST);
+    if batch.status == Some(BatchStatus::Closed) {
+        let _ = txn.rollback().await;
+        return Err(StatusCode::CONFLICT);
     }
 
-    let mut active: batches::ActiveModel = batch.into();
-    active.status = Set(Some(BatchStatus::Closed));
-    active.closed_at = Set(Some(Utc::now().into()));
-    let updated = active
-        .update(&txn)
+    let closed_at = Utc::now();
+    let changes = batches::ActiveModel {
+        status: Set(Some(BatchStatus::Closed)),
+        closed_at: Set(Some(closed_at.into())),
+        ..Default::default()
+    };
+    match batches::Entity::update_many()
+        .set(changes)
+        .filter(batches::Column::BatchId.eq(batch_id))
+        .filter(
+            Condition::any()
+                .add(Expr::col(batches::Column::Status).is_null())
+                .add(batches::Column::Status.ne(BatchStatus::Closed)),
+        )
+        .exec(&txn)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    // Auto-expire any still-PENDING orders on this batch
-    let pending_orders = orders::Entity::find()
-        .filter(orders::Column::BatchId.eq(batch_id))
-        .filter(orders::Column::Status.eq(OrderStatus::Pending))
-        .all(&txn)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-    let expired_at = Utc::now().into();
-    for order in pending_orders {
-        let mut order_active: orders::ActiveModel = order.clone().into();
-        order_active.status = Set(OrderStatus::Expired);
-        order_active.expired_at = Set(Some(expired_at));
-        order_active
-            .update(&txn)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-
-        let audit = audit_log::ActiveModel {
-            order_id: Set(order.order_id),
-            actor_type: Set("system".to_string()),
-            actor_id: Set(0),
-            action: Set("status_change".to_string()),
-            field_changed: Set(Some("status".to_string())),
-            old_value: Set(Some("PENDING".to_string())),
-            new_value: Set(Some("EXPIRED".to_string())),
-            ..Default::default()
-        };
-        audit
-            .insert(&txn)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    {
+        Ok(result) if result.rows_affected == 1 => {}
+        Ok(_) => {
+            let _ = txn.rollback().await;
+            return Err(StatusCode::CONFLICT);
+        }
+        Err(_) => {
+            let _ = txn.rollback().await;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
     }
+
+    if let Err(status) = expire_pending_orders_for_batch(&txn, batch_id).await {
+        let _ = txn.rollback().await;
+        return Err(status);
+    }
+
+    let updated = match batches::Entity::find_by_id(batch_id).one(&txn).await {
+        Ok(Some(batch)) => batch,
+        Ok(None) => {
+            let _ = txn.rollback().await;
+            return Err(StatusCode::NOT_FOUND);
+        }
+        Err(_) => {
+            let _ = txn.rollback().await;
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+    };
 
     txn.commit()
         .await
