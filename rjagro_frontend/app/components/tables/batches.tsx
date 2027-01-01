@@ -1,26 +1,40 @@
 'use client'
-import React from 'react';
+import React, { useMemo } from 'react';
 import TableSkeletonRows from '@/app/components/ui/table_skeleton_rows';
 import { Inbox,  ChevronRight } from 'lucide-react';
-import { Batch } from '@/app/types/interfaces';
+import { Batch, BirdCountHistory } from '@/app/types/interfaces';
 import { useBatchesSorting } from '@/app/hooks/custom_sorting';
 import SortableHeader from './sortable_headers/header';
 import Link from 'next/link';
 
 interface BatchesTableProps {
     batches: Batch[];
+    birdCountHistory?: BirdCountHistory[];
     loading: boolean;
 }
 
 const BatchesTable: React.FC<BatchesTableProps> = ({
     batches,
+    birdCountHistory = [],
     loading,
 }) => {
     const { sortedData, requestSort, getSortIcon } = useBatchesSorting(batches);
 
-    const calculateMortality = (initial: number, current: number): number => {
-        if (initial === 0) return 0;
-        return ((initial - current) / initial) * 100;
+    const deathsByBatch = useMemo(() => {
+        const map = new Map<number, number>();
+        birdCountHistory.forEach(row => {
+            map.set(row.batch_id, (map.get(row.batch_id) ?? 0) + (Number(row.deaths) || 0));
+        });
+        return map;
+    }, [birdCountHistory]);
+
+    // Mortality uses explicitly recorded bird-count history deaths. Manual
+    // additions, stock returns and legacy reconciliation make
+    // initial - current - sold an unreliable mortality estimate.
+    const calculateMortality = (batch: Batch): number => {
+        if (batch.initial_bird_count <= 0) return 0;
+        const deaths = deathsByBatch.get(batch.batch_id) ?? 0;
+        return (deaths / batch.initial_bird_count) * 100;
     };
 
     const calculateDaysRunning = (startDate: string, endDate: string, status: string): number => {
@@ -129,14 +143,19 @@ const BatchesTable: React.FC<BatchesTableProps> = ({
                                         {batch.current_bird_count}
                                     </td>
                                     <td className="px-4 py-4 whitespace-nowrap text-sm text-gray-900">
-                                        <span className={`inline-flex px-2 py-1 text-xs font-semibold rounded-full ${calculateMortality(batch.initial_bird_count, batch.current_bird_count) > 10
-                                            ? 'bg-red-100 text-red-800'
-                                            : calculateMortality(batch.initial_bird_count, batch.current_bird_count) > 5
-                                                ? 'bg-yellow-100 text-yellow-800'
-                                                : 'bg-green-100 text-green-800'
-                                            }`}>
-                                            {calculateMortality(batch.initial_bird_count, batch.current_bird_count).toFixed(1)}%
-                                        </span>
+                                        {(() => {
+                                            const mortality = calculateMortality(batch);
+                                            return (
+                                                <span className={`inline-flex px-2 py-1 text-xs font-semibold rounded-full ${mortality > 10
+                                                    ? 'bg-red-100 text-red-800'
+                                                    : mortality > 5
+                                                        ? 'bg-yellow-100 text-yellow-800'
+                                                        : 'bg-green-100 text-green-800'
+                                                    }`}>
+                                                    {mortality.toFixed(1)}%
+                                                </span>
+                                            );
+                                        })()}
                                     </td>
                                     <td className="px-4 py-4 whitespace-nowrap text-sm text-gray-900">
                                         <span className={`inline-flex px-2 py-1 text-xs font-semibold rounded-full ${batch.status === 'Closed'

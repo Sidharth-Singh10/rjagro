@@ -199,6 +199,10 @@ pub struct BatchResponse {
     pub activated_at: Option<DateTimeWithTimeZone>,
     pub closed_at: Option<DateTimeWithTimeZone>,
     pub farm: Option<FarmInfo>,
+    /// Explicit ledger reconciliation timestamp; null means old/unreconciled
+    /// and bird-stock mutations are blocked for this batch.
+    pub bird_ledger_reconciled_at: Option<DateTimeWithTimeZone>,
+    pub bird_ledger_opening_count: Option<i32>,
 }
 
 #[derive(Debug, Serialize)]
@@ -420,7 +424,11 @@ pub struct CreateTraderPayment {
     pub payment_mode: Option<String>,
     pub reference_number: Option<String>,
     pub notes: Option<String>,
+    /// Accepted for backward compatibility but ignored; the server records the
+    /// authenticated actor from the JWT instead.
     pub created_by: i32,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, FromQueryResult, Serialize)]
@@ -769,6 +777,41 @@ pub struct LimitQuery {
 #[derive(Debug, Deserialize)]
 pub struct BatchSalesQuery {
     pub batch_id: Option<i32>,
+    /// Admin-only opt-in used by reconciliation tooling; active sales are the
+    /// default so existing total/reporting consumers never include voided rows.
+    pub include_voided: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VoidBatchSalePayload {
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchSaleVoidQuery {
+    pub batch_id: Option<i32>,
+}
+
+#[derive(Debug, Serialize, FromQueryResult)]
+pub struct BatchSaleVoidView {
+    pub void_id: i32,
+    pub sale_id: i32,
+    pub batch_id: i32,
+    pub item_code: String,
+    pub trader_id: i32,
+    pub app_trader_id: Option<i32>,
+    pub avg_weight: Decimal,
+    pub rate: Decimal,
+    pub quantity: Decimal,
+    pub value: Decimal,
+    pub payment_type: String,
+    pub sale_date: NaiveDate,
+    pub order_id: Option<i32>,
+    pub reason: String,
+    pub voided_by: i32,
+    pub voided_by_name: Option<String>,
+    pub voided_at: DateTimeWithTimeZone,
+    pub txn_group_id: uuid::Uuid,
 }
 
 #[derive(Debug, Deserialize)]
@@ -890,6 +933,10 @@ pub struct CreateTraderPaymentPayload {
     /// "cash" | "bank"
     pub payment_mode: String,
     pub screenshot_url: Option<String>,
+    /// Required client-generated UUID; validated by the handler so missing or
+    /// malformed keys return 400 rather than bypassing idempotency.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -942,6 +989,12 @@ pub struct AuditLogView {
 pub struct WeightPayload {
     pub actual_weight: Decimal,
     pub actual_birds: i32,
+}
+
+#[derive(Deserialize, Default)]
+pub struct ClearWeightQuery {
+    #[serde(default)]
+    pub confirm_expired: bool,
 }
 
 #[derive(Deserialize)]

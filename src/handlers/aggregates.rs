@@ -359,12 +359,16 @@ pub async fn allocation_fcr_handler(
         ),
         weight AS (
             SELECT
-                batch_id,
-                SUM(avg_weight) AS weight_kg
+                bs.batch_id,
+                SUM(bs.avg_weight) AS weight_kg
             FROM
-                batch_sales
+                batch_sales bs
+            WHERE
+                NOT EXISTS (
+                    SELECT 1 FROM batch_sale_voids v WHERE v.sale_id = bs.id
+                )
             GROUP BY
-                batch_id
+                bs.batch_id
         )
         SELECT
             f.batch_id,

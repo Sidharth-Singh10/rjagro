@@ -83,11 +83,25 @@ See the generated foreign keys above, `database/relationships.md`, or run
 
 ## Data Flow
 
-Unknown — needs verification.
+Trader-created orders start `PENDING`; supervisors enter weight
+(`WEIGHT_ENTERED`), then close (`CONFIRMED`, creating a linked `batch_sales`
+row), clear weight back to `PENDING`, or reject (`REJECTED_BY_SUPERVISOR`).
+Traders may cancel only their own `PENDING` orders (`CANCELLED_BY_TRADER`).
+Closing a batch expires its still-`PENDING` orders (`EXPIRED`).
 
 ## Important Invariants
 
-Unknown — needs verification. See `database/invariants.md`.
+- Transitions are validated under PostgreSQL row locks in the order
+  `batches` → `orders` → financial rows, and every status update is conditional
+  on the expected previous status (losers receive `409 Conflict`).
+- Terminal states (`CONFIRMED`, `CANCELLED_BY_TRADER`,
+  `REJECTED_BY_SUPERVISOR`, `EXPIRED`) have no outgoing order transitions.
+- A closed batch has no `PENDING` orders; batch closure expires them with
+  `system` audit entries.
+- Supervisor close writes exactly one receivable `batch_sales` row with
+  matching `order_id` and `app_trader_id` (Dr 110 / Cr 108), plus ledger
+  postings and closure-summary update, in the same transaction. See
+  `batch_sales_order_id_additions.sql`.
 
 ## Common Queries
 

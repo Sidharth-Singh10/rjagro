@@ -22,8 +22,8 @@ use axum::{
 };
 use chrono::{DateTime, Datelike, FixedOffset, Months, NaiveDate, Utc};
 use entity::{
-    batch_closure_summary, batch_sales, batches, ledger_accounts, ledger_entries,
-    metric_snapshots, other_expenses,
+    batch_closure_summary, batch_sales, batches, bird_count_history, ledger_accounts,
+    ledger_entries, metric_snapshots, other_expenses,
     sea_orm_active_enums::LedgerAccountType,
 };
 use sea_orm::{
@@ -374,11 +374,15 @@ pub async fn refresh_metrics_range(
             .unwrap_or(range_end),
     );
 
-    let sales = batch_sales::Entity::find()
+    let voided_sales = crate::handlers::batch_sales::voided_sale_ids(db).await?;
+    let mut sales_query = batch_sales::Entity::find()
         .filter(batch_sales::Column::CreatedAt.gte(range_start_dt))
-        .filter(batch_sales::Column::CreatedAt.lt(range_end_exclusive_dt))
-        .all(db)
-        .await?;
+        .filter(batch_sales::Column::CreatedAt.lt(range_end_exclusive_dt));
+    if !voided_sales.is_empty() {
+        sales_query =
+            sales_query.filter(batch_sales::Column::Id.is_not_in(voided_sales.clone()));
+    }
+    let sales = sales_query.all(db).await?;
 
     let closures = batch_closure_summary::Entity::find()
         .filter(batch_closure_summary::Column::EndDate.gte(range_start))
@@ -391,10 +395,28 @@ pub async fn refresh_metrics_range(
     let closed_batch_sales = if closed_batch_ids.is_empty() {
         Vec::new()
     } else {
-        batch_sales::Entity::find()
-            .filter(batch_sales::Column::BatchId.is_in(closed_batch_ids.clone()))
+        let mut query = batch_sales::Entity::find()
+            .filter(batch_sales::Column::BatchId.is_in(closed_batch_ids.clone()));
+        if !voided_sales.is_empty() {
+            query = query.filter(batch_sales::Column::Id.is_not_in(voided_sales.clone()));
+        }
+        query.all(db).await?
+    };
+    // Mortality comes from explicitly recorded bird_count_history deaths.
+    // Do not infer it from initial - live - sold: manual additions and legacy
+    // opening reconciliation distort that arithmetic.
+    let closed_batch_history_deaths: HashMap<i32, i32> = if closed_batch_ids.is_empty() {
+        HashMap::new()
+    } else {
+        let mut map: HashMap<i32, i32> = HashMap::new();
+        for h in bird_count_history::Entity::find()
+            .filter(bird_count_history::Column::BatchId.is_in(closed_batch_ids.clone()))
             .all(db)
             .await?
+        {
+            *map.entry(h.batch_id).or_insert(0) += h.deaths;
+        }
+        map
     };
 
     // Ledger entries from range start onwards: covers in-period flows plus the
@@ -546,15 +568,22 @@ pub async fn refresh_metrics_range(
             .sum();
         let birds_sold: Decimal = period_sales.iter().map(|s| s.quantity).sum();
 
-        let initial_birds: Decimal = period_closures
+        let mortality_basis_initial: Decimal = period_closures
             .iter()
             .map(|c| Decimal::from(c.initial_chicken_count))
             .sum();
-        let available_birds: Decimal = period_closures
+        let mortality_deaths: Decimal = period_closures
             .iter()
-            .map(|c| Decimal::from(c.available_chicken_count))
+            .map(|c| {
+                Decimal::from(
+                    closed_batch_history_deaths
+                        .get(&c.batch_id)
+                        .copied()
+                        .unwrap_or(0),
+                )
+            })
             .sum();
-        let mortality_pct = pct(initial_birds - available_birds, initial_birds);
+        let mortality_pct = pct(mortality_deaths, mortality_basis_initial);
 
         let cash_balance = balance_at(CASH_ACCOUNT_ID, period.end);
         let receivables = balance_at(RECEIVABLE_ACCOUNT_ID, period.end);

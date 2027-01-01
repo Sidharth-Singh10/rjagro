@@ -10,6 +10,7 @@
 - **JWT signing bug** (`src/auth/login.rs:64`): `/login` was signing tokens with the literal string `"JWT_SECRET"` instead of the env var. **Fixed** — now reads `JWT_SECRET` from the environment. Verified: `cargo check` clean.
 
 - **Deployable SQL** (`trader_schema_additions.sql`): a new idempotent SQL file for the per-trader ledger (`trader_ledger_entries` table + `ledger_entry_type`/`payment_mode` enums + `users.phone` column). Apply after `rjagro_schema_backup.sql` on a fresh database.
+- **Payment idempotency SQL** (`payment_idempotency_schema_additions.sql`): additive, idempotent `payment_idempotency_keys` table for durable claims + replay of trader payment POSTs. Apply before the backend that enforces `idempotency_key`; see `PAYMENT_IDEMPOTENCY_ROLLOUT.md` for migration, old-client rollout order, verification and rollback.
 
 - **`.env.example`** added to both `rjagro_traders` and `rjagro_supervisor` documenting the required `VITE_API_BASE_URL` variable.
 
@@ -82,9 +83,9 @@ For Tauri builds (native app), `tauri.localhost` origin is already in backend CO
 
 ## 5. Deployment order (recommended)
 
-1. **Database**: apply `backup.sql` → `rjagro_schema_backup.sql` → `trader_schema_additions.sql` → `metrics_schema_additions.sql` → `backup_runs_schema_additions.sql`.
+1. **Database**: apply `backup.sql` → `rjagro_schema_backup.sql` → `trader_schema_additions.sql` → `metrics_schema_additions.sql` → `backup_runs_schema_additions.sql` → `payment_idempotency_schema_additions.sql`.
 2. **Backend**: build Docker image or `cargo build --release`; set `DATABASE_URL` + `JWT_SECRET`.
-3. **Frontends**: build each with `VITE_API_BASE_URL` pointing to the backend; serve static `dist/` or build Tauri native apps.
+3. **Frontends**: build each with `VITE_API_BASE_URL` pointing to the backend; serve static `dist/` or build Tauri native apps. For the trader-payment idempotency rollout, deploy the updated web + supervisor clients **before** the backend requiring `idempotency_key`; old clients then get a clear `400` instead of a keyless bypass. See `PAYMENT_IDEMPOTENCY_ROLLOUT.md`.
 4. **Verify**: login as trader (`/trader/login`) and supervisor (`/login`); exercise the full order lifecycle.
 
 ---

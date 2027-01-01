@@ -159,6 +159,8 @@ export interface Batch {
   activated_at?: string | null;
   closed_at?: string | null;
   farm?: Farm | null;
+  bird_ledger_reconciled_at?: string | null;
+  bird_ledger_opening_count?: number | null;
 }
 
 export interface Farm {
@@ -648,6 +650,31 @@ export interface BatchSalePayload {
   sale_date: string;
 }
 
+export interface BatchSaleVoid {
+  void_id: number;
+  sale_id: number;
+  batch_id: number;
+  item_code: string;
+  trader_id: number;
+  app_trader_id?: number | null;
+  avg_weight: number;
+  rate: number;
+  quantity: number;
+  value: number;
+  payment_type: string;
+  sale_date: string;
+  order_id?: number | null;
+  reason: string;
+  voided_by: number;
+  voided_by_name?: string | null;
+  voided_at: string;
+  txn_group_id: string;
+}
+
+export interface VoidBatchSalePayload {
+  reason: string;
+}
+
 export interface AppTrader {
   id: number;
   name: string;
@@ -681,6 +708,7 @@ export interface CreateTraderPaymentPayload {
   amount: number;
   payment_mode: string;
   screenshot_url?: string;
+  idempotency_key: string;
 }
 
 export interface NewBatchSale {
@@ -803,6 +831,7 @@ export interface TraderPaymentPayload {
   reference_number?: string;
   notes?: string;
   created_by: number;
+  idempotency_key: string;
 }
 
 export interface TraderLedgerEntry {

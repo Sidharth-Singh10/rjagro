@@ -13,6 +13,7 @@ use crate::{
             get_returnable_allocation_lines_handler, get_sales_by_batch_id_handler,
             get_stock_returns_by_batch_id_handler,
         },
+        bird_ledger::get_batch_bird_movements_handler,
         suppliers::{
             get_supplier_ledger_handler, get_supplier_payables, get_supplier_payments_byid_handler,
         },
@@ -56,6 +57,10 @@ pub fn fetch_by_id() -> Router<DatabaseConnection> {
         .route(
             "/bird_count_history/{id}",
             get(get_bird_count_history_handler),
+        )
+        .route(
+            "/bird_movements/{id}",
+            get(get_batch_bird_movements_handler),
         )
         .route("/growing_charges", post(generate_pdf_handler))
 }
