@@ -154,11 +154,11 @@ async fn sell(
             })?;
             (linked, Some(app_trader_id), applied)
         } else {
-            // A linked customer cannot bypass their ceiling via the legacy selector.
+            // Linked receivables must use the app ledger even without a limit:
+            // the customer may have a prepaid balance to apply.
             if payload.payment_type == PaymentType::Receivable
                 && app_traders::Entity::find()
                     .filter(app_traders::Column::LinkedTraderId.eq(payload.trader_id))
-                    .filter(app_traders::Column::CreditLimit.is_not_null())
                     .one(&txn)
                     .await
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?

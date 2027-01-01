@@ -427,6 +427,59 @@ fn whole_quantity_rejects_zero_negative_fractional_and_overflow() {
 }
 
 #[tokio::test]
+async fn advance_guard_blocks_legacy_receivables_even_without_a_limit() {
+    let db = test_db().await;
+    db.execute_unprepared("UPDATE app_traders SET credit_limit = NULL WHERE id = 1")
+        .await
+        .unwrap();
+    let mut sale = sale_payload(20, dec("1"));
+    sale.payment_type = PaymentType::Receivable;
+    let result = create_batch_sale(State(db.clone()), Extension("42".into()), axum::Json(sale)).await;
+    assert_eq!(result.unwrap_err(), axum::http::StatusCode::CONFLICT);
+    assert!(batch_sales::Entity::find().all(&db).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn advance_guard_rejects_unallocated_journals_and_purchases() {
+    use crate::models::{CreateLedgerEntry, CreatePurchase};
+    let db = test_db().await;
+    db.execute_unprepared(
+        "INSERT INTO ledger_accounts (account_id, name, account_type, current_balance)
+         VALUES (113, 'Customer Advances', 'liability', 100)",
+    )
+    .await
+    .unwrap();
+    let entry = CreateLedgerEntry {
+        account_id: 113,
+        debit: None,
+        credit: Some(dec("10")),
+        txn_date: date(2027, 1, 2),
+        narration: None,
+        reference_table: None,
+        reference_id: None,
+        created_by: Some(42),
+    };
+    let result = super::inserts::create_ledger_entry(State(db.clone()), axum::Json(entry)).await;
+    assert_eq!(result.unwrap_err(), axum::http::StatusCode::BAD_REQUEST);
+    for (inventory_account_id, payment_account_id) in [(113, 101), (104, 113)] {
+        let purchase = CreatePurchase {
+            item_code: "CHICK1".into(),
+            quantity: dec("1"),
+            cost_per_unit: dec("10"),
+            purchase_date: date(2027, 1, 2),
+            supplier_id: 1,
+            supplier: None,
+            created_by: Some(42),
+            inventory_account_id,
+            payment_account_id,
+            payment_type: PaymentType::Cash,
+        };
+        let result = super::purchases::create_purchase(State(db.clone()), axum::Json(purchase)).await;
+        assert_eq!(result.unwrap_err(), axum::http::StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
 async fn direct_sale_rejects_oversell_without_summary_and_rolls_back() {
     let db = test_db().await;
     db.execute_unprepared(

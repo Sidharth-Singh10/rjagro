@@ -459,6 +459,10 @@ pub async fn create_ledger_entry(
     State(db): State<DatabaseConnection>,
     Json(payload): Json<CreateLedgerEntry>,
 ) -> Result<Json<ledger_entries::Model>, StatusCode> {
+    // Advance postings require a matching trader balance mutation.
+    if payload.account_id == crate::consts::CUSTOMER_ADVANCES_ACCOUNT_ID {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     // Validate presence and non-negativity of amounts
     let debit_val = payload.debit.unwrap_or(Decimal::ZERO);
     let credit_val = payload.credit.unwrap_or(Decimal::ZERO);

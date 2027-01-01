@@ -63,7 +63,7 @@ const AddBatchSaleModal: React.FC<AddBatchSaleModalProps> = ({
     const [reason, setReason] = useState("");
     const receivable = formState.payment_type === "Receivable";
     const appId = formState.app_trader_id;
-    const linked = receivable && appTraders.some(t => t.credit_limit != null && t.linked_trader_id === formState.trader_id);
+    const linked = receivable && appTraders.some(t => t.linked_trader_id === formState.trader_id);
     const { data: credit, refetch, isError } = useQuery({
         queryKey: ["sale-credit", appId],
         enabled: isOpen && receivable && !!appId,

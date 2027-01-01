@@ -35,6 +35,11 @@ pub async fn create_purchase(
     State(db): State<DatabaseConnection>,
     Json(payload): Json<CreatePurchase>,
 ) -> Result<Json<purchases::Model>, StatusCode> {
+    if [payload.inventory_account_id, payload.payment_account_id]
+        .contains(&crate::consts::CUSTOMER_ADVANCES_ACCOUNT_ID)
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     let txn = db
         .begin()
         .await
