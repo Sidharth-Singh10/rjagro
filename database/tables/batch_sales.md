@@ -94,7 +94,9 @@ of NULLs but only one sale per non-null order id.
 
 ## Important Invariants
 
-- `value = avg_weight × rate`.
+- `avg_weight` stores total kilograms for both manual and supervisor sales.
+  `value` is total kilograms × rate, rounded to paise. Divide by `quantity`
+  only when calculating per-bird weight. See [historical audit](../../tasks/supervisor-sale-weight.md).
 - `sale_date` defaults to `CURRENT_DATE`; use `created_at` for real timing.
 - Closure revenue equals the sum of active (non-voided) sales per batch (INV-3).
 - One audited void per sale (`batch_sale_voids.sale_id` unique); originals and

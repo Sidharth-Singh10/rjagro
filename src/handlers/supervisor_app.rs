@@ -496,8 +496,6 @@ async fn close_order_in_txn(
     // is a credit sale: Dr receivable 110 / Cr revenue 108, never cash.
     let legacy_trader_id = app_trader.linked_trader_id.ok_or(StatusCode::BAD_REQUEST)?;
 
-    let avg_weight = payload.actual_weight / Decimal::from(payload.actual_birds);
-
     let new_sale = batch_sales::ActiveModel {
         item_code: Set("DC101".to_string()),
         batch_id: Set(order.batch_id),
@@ -505,7 +503,8 @@ async fn close_order_in_txn(
         app_trader_id: Set(Some(order.trader_id)),
         order_id: Set(Some(order_id)),
         sale_origin: Set(Some("ORDER".to_string())),
-        avg_weight: Set(avg_weight),
+        // Legacy column name: manual sales, FCR and reports use total kilograms.
+        avg_weight: Set(payload.actual_weight),
         rate: Set(payload.entry_rate),
         quantity: Set(Decimal::from(payload.actual_birds)),
         value: Set(total_amount),

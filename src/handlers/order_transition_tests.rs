@@ -858,6 +858,7 @@ async fn concurrent_close_posts_financials_once_and_links_order() {
     assert_eq!(sale.batch_id, fixture.batch_id);
     assert_eq!(sale.trader_id, fixture.legacy_trader_id);
     assert_eq!(sale.quantity, Decimal::from(expected_birds));
+    assert_eq!(sale.avg_weight, expected_weight);
     assert_eq!(sale.rate, expected_rate);
     assert_eq!(sale.value, expected_total);
     assert_eq!(sale.payment_type, PaymentType::Receivable);

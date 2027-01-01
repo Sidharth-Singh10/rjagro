@@ -450,6 +450,69 @@ async fn close_records_both_measurements_and_authenticated_admin_on_ordinary_clo
 }
 
 #[tokio::test]
+async fn both_sale_paths_store_total_kg_for_sales_and_fcr() {
+    let db = test_db().await;
+    seed_base(&db).await;
+    db.execute_unprepared(
+        "UPDATE batches SET initial_bird_count=602, current_bird_count=602,
+         bird_ledger_opening_count=602 WHERE batch_id=20;
+         UPDATE app_traders SET credit_limit=NULL WHERE id=1;",
+    )
+    .await
+    .unwrap();
+
+    let weight = dec("645.75");
+    let rate = dec("109");
+    let birds = 301;
+    let _ = close_order_handler(
+        State(db.clone()),
+        Path(1),
+        Extension("5".into()),
+        Extension(UserRole::Supervisor),
+        axum::Json(CloseOrderPayload {
+            expected_weight: Some(dec("100")),
+            expected_birds: Some(10),
+            correction_reason: Some("Final weigh-in".into()),
+            actual_weight: weight,
+            actual_birds: birds,
+            entry_rate: rate,
+        }),
+    )
+    .await
+    .unwrap();
+    let _ = super::batch_sales::create_batch_sale(
+        State(db.clone()),
+        Extension("5".into()),
+        axum::Json(crate::models::CreateBatchSale {
+            item_code: "DC101".into(),
+            batch_id: 20,
+            trader_id: 10,
+            app_trader_id: Some(1),
+            quantity: Decimal::from(birds),
+            avg_weight: weight,
+            rate,
+            payment_type: PaymentType::Receivable,
+            created_by: 5,
+            sale_date: NaiveDate::from_ymd_opt(2026, 12, 28).unwrap(),
+        }),
+    )
+    .await
+    .unwrap();
+
+    let sales = batch_sales::Entity::find().all(&db).await.unwrap();
+    assert_eq!(sales.len(), 2);
+    assert!(sales.iter().any(|s| s.order_id == Some(1)));
+    assert!(sales.iter().any(|s| s.order_id.is_none()));
+    for sale in &sales {
+        assert_eq!(sale.quantity, Decimal::from(birds));
+        assert_eq!(sale.value, dec("70386.75"));
+        assert_eq!(sale.avg_weight, weight);
+    }
+    let sold_kg: Decimal = sales.iter().map(|s| s.avg_weight).sum();
+    assert_eq!(sold_kg, dec("1291.50"));
+}
+
+#[tokio::test]
 async fn supervisor_close_posts_receivable_to_110_and_108_and_never_duplicates_due() {
     let db = test_db().await;
     seed_base(&db).await;
