@@ -769,6 +769,41 @@ pub struct LimitQuery {
 #[derive(Debug, Deserialize)]
 pub struct BatchSalesQuery {
     pub batch_id: Option<i32>,
+    /// Admin-only opt-in used by reconciliation tooling; active sales are the
+    /// default so existing total/reporting consumers never include voided rows.
+    pub include_voided: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VoidBatchSalePayload {
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BatchSaleVoidQuery {
+    pub batch_id: Option<i32>,
+}
+
+#[derive(Debug, Serialize, FromQueryResult)]
+pub struct BatchSaleVoidView {
+    pub void_id: i32,
+    pub sale_id: i32,
+    pub batch_id: i32,
+    pub item_code: String,
+    pub trader_id: i32,
+    pub app_trader_id: Option<i32>,
+    pub avg_weight: Decimal,
+    pub rate: Decimal,
+    pub quantity: Decimal,
+    pub value: Decimal,
+    pub payment_type: String,
+    pub sale_date: NaiveDate,
+    pub order_id: Option<i32>,
+    pub reason: String,
+    pub voided_by: i32,
+    pub voided_by_name: Option<String>,
+    pub voided_at: DateTimeWithTimeZone,
+    pub txn_group_id: uuid::Uuid,
 }
 
 #[derive(Debug, Deserialize)]

@@ -239,6 +239,16 @@ async fn build_ledger(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    // A voided direct sale keeps its original debit row and appends a
+    // reversal row linked to the same sale. Reversals reduce net debits and
+    // are shown in history; payments remain untouched as available credit.
+    let manual_reversals = trader_ledger_entries::Entity::find()
+        .filter(trader_ledger_entries::Column::TraderId.eq(trader_id))
+        .filter(trader_ledger_entries::Column::EntryType.eq(LedgerEntryType::Reversal))
+        .all(db)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
     let in_range = |d: NaiveDate| -> bool {
         let ok_from = from.map(|f| d >= f).unwrap_or(true);
         let ok_to = to.map(|t| d <= t).unwrap_or(true);
@@ -300,6 +310,24 @@ async fn build_ledger(
             payment_mode: None,
             screenshot_url: None,
             created_at: d.created_at,
+        });
+    }
+
+    for r in manual_reversals {
+        let date = r.created_at.date_naive();
+        if !in_range(date) {
+            continue;
+        }
+        total_debits -= r.amount;
+        entries.push(LedgerEntryView {
+            id: Some(r.id),
+            order_id: r.order_id,
+            inquiry_number: None,
+            entry_type: "reversal".to_string(),
+            amount: r.amount,
+            payment_mode: None,
+            screenshot_url: None,
+            created_at: r.created_at,
         });
     }
 

@@ -648,6 +648,31 @@ export interface BatchSalePayload {
   sale_date: string;
 }
 
+export interface BatchSaleVoid {
+  void_id: number;
+  sale_id: number;
+  batch_id: number;
+  item_code: string;
+  trader_id: number;
+  app_trader_id?: number | null;
+  avg_weight: number;
+  rate: number;
+  quantity: number;
+  value: number;
+  payment_type: string;
+  sale_date: string;
+  order_id?: number | null;
+  reason: string;
+  voided_by: number;
+  voided_by_name?: string | null;
+  voided_at: string;
+  txn_group_id: string;
+}
+
+export interface VoidBatchSalePayload {
+  reason: string;
+}
+
 export interface AppTrader {
   id: number;
   name: string;

@@ -89,11 +89,14 @@ pub async fn build_batch_sales_info(
     db: &DatabaseConnection,
     batch_id: i32,
 ) -> Result<BatchSalesInfo, DbErr> {
-    // 1. Fetch all sales records for this batch
-    let sales = batch_sales::Entity::find()
-        .filter(batch_sales::Column::BatchId.eq(batch_id))
-        .all(db)
-        .await?;
+    // 1. Fetch active (non-voided) sales records for this batch
+    let voided = crate::handlers::batch_sales::voided_sale_ids(db).await?;
+    let mut sales_query =
+        batch_sales::Entity::find().filter(batch_sales::Column::BatchId.eq(batch_id));
+    if !voided.is_empty() {
+        sales_query = sales_query.filter(batch_sales::Column::Id.is_not_in(voided));
+    }
+    let sales = sales_query.all(db).await?;
 
     // 2. Fetch the closure summary (for revenue)
     let summary = batch_closure_summary::Entity::find()
@@ -104,17 +107,24 @@ pub async fn build_batch_sales_info(
     // --- Calculations ---
 
     // A. Total Birds Sold: Sum of 'quantity'
-    let total_birds_sold = sales.iter().map(|s| s.quantity).sum();
+    let total_birds_sold: Decimal = sales.iter().map(|s| s.quantity).sum();
 
-    let total_weight = sales.iter().map(|s| s.avg_weight).sum();
+    let total_weight: Decimal = sales.iter().map(|s| s.avg_weight).sum();
 
-    // C. Average Weight: Total Weight / Total Birds
-    let avg_weight: Decimal =
-        (Decimal::from(total_weight) / Decimal::from(total_birds_sold)).round_dp(2);
+    // C. Average Weight: Total Weight / Total Birds (0 when all sales are voided)
+    let avg_weight: Decimal = if total_birds_sold > Decimal::ZERO {
+        (total_weight / total_birds_sold).round_dp(2)
+    } else {
+        Decimal::ZERO
+    };
 
     // D. Average Selling Rate: Revenue / Total Weight
     let avg_selling_rate = if let Some(s) = summary {
-        (Decimal::from(s.revenue) / Decimal::from(total_weight)).round_dp(2)
+        if total_weight > Decimal::ZERO {
+            (s.revenue / total_weight).round_dp(2)
+        } else {
+            Decimal::ZERO
+        }
     } else {
         Decimal::from_f32(0.0).unwrap()
     };
@@ -297,10 +307,12 @@ pub async fn build_rearing_charges(
     .round_dp(2);
 
     // 5. Rearing Charges per Bird
-    // Formula: total_rearing / total_birds_sold
-    let rearing_charges_per_bird = (Decimal::from(total_rearing_charges)
-        / Decimal::from(batch_sales.total_birds_sold))
-    .round_dp(2);
+    // Formula: total_rearing / total_birds_sold (0 when all sales are voided)
+    let rearing_charges_per_bird = if batch_sales.total_birds_sold > Decimal::ZERO {
+        (total_rearing_charges / batch_sales.total_birds_sold).round_dp(2)
+    } else {
+        Decimal::ZERO
+    };
 
     // 6. Hardcoded Nones
     let fcr_deduct_earning: Option<Decimal> = None;

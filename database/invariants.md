@@ -50,7 +50,7 @@ Re-verified 2026-10-10 after the stock-return pricing: zero rows.
 
 ## INV-3 — Batch closure revenue equals recorded sales
 
-**Statement:** `batch_closure_summary.revenue` equals the sum of `batch_sales.value` for the batch.
+**Statement:** `batch_closure_summary.revenue` equals the sum of active (non-voided) `batch_sales.value` for the batch.
 
 **Evidence:** `src/handlers/metrics.rs`, commit `be79691` (closure revenue computed from recorded sales).
 
@@ -59,7 +59,12 @@ Re-verified 2026-10-10 after the stock-return pricing: zero rows.
 ```sql
 SELECT bcs.batch_id, bcs.revenue, s.total
 FROM batch_closure_summary bcs
-JOIN (SELECT batch_id, SUM(value) AS total FROM batch_sales GROUP BY batch_id) s USING (batch_id)
+JOIN (
+    SELECT bs.batch_id, SUM(bs.value) AS total
+    FROM batch_sales bs
+    WHERE NOT EXISTS (SELECT 1 FROM batch_sale_voids v WHERE v.sale_id = bs.id)
+    GROUP BY bs.batch_id
+) s USING (batch_id)
 WHERE bcs.revenue <> s.total;
 ```
 
@@ -67,7 +72,7 @@ WHERE bcs.revenue <> s.total;
 
 ## INV-4 — Trader amount due formula
 
-**Statement:** `amount_due = SUM(batch_sales.value WHERE payment_type='RECEIVABLE') − SUM(trader_payments.amount)`.
+**Statement:** `amount_due = SUM(active non-voided batch_sales.value WHERE payment_type='RECEIVABLE') − SUM(trader_payments.amount)`. Payments are preserved on void, so a paid-then-voided sale leaves a negative due (available credit).
 
 **Evidence:** `src/handlers/fetch_all.rs` (`get_traders_handler`).
 
@@ -77,7 +82,13 @@ WHERE bcs.revenue <> s.total;
 SELECT t.trader_id,
        COALESCE(s.total, 0) - COALESCE(p.paid, 0) AS amount_due
 FROM traders t
-LEFT JOIN (SELECT trader_id, SUM(value) AS total FROM batch_sales WHERE payment_type = 'RECEIVABLE' GROUP BY trader_id) s USING (trader_id)
+LEFT JOIN (
+    SELECT bs.trader_id, SUM(bs.value) AS total
+    FROM batch_sales bs
+    WHERE bs.payment_type = 'RECEIVABLE'
+      AND NOT EXISTS (SELECT 1 FROM batch_sale_voids v WHERE v.sale_id = bs.id)
+    GROUP BY bs.trader_id
+) s USING (trader_id)
 LEFT JOIN (SELECT trader_id, SUM(amount) AS paid FROM trader_payments GROUP BY trader_id) p USING (trader_id);
 ```
 
@@ -200,3 +211,50 @@ Before the repair all 15 chick lots with a rounding residual showed up here, and
 1. State it in one sentence and cite the evidence (file path or commit).
 2. Include a verification query that returns offending rows.
 3. Run it; record the result and the date; only then mark it verified.
+
+## INV-8 — A sale is voided at most once with a linked reversal
+
+**Statement:** Every `batch_sale_voids` row has one non-blank reason, an admin
+actor and timestamp, references one sale (`sale_id` unique), and owns exactly
+one balanced inverse journal group. Active totals exclude voided sales while
+the original sale, journal, trader-ledger debits and payments remain. A linked
+confirmed order becomes `REVERSED`; a direct app receivable debit gets one
+linked `reversal` trader-ledger row. Voiding does not modify or delete
+payments.
+
+**Evidence:** `batch_sale_voids_schema_additions.sql`,
+`src/handlers/batch_sales.rs` (`void_batch_sale`, `plan_ledger_reversal`),
+migration/docs `database/history/2027-01-01-batch-sale-voids.md`.
+
+**Verification SQL:**
+
+```sql
+-- one void per sale and no blank reason
+SELECT sale_id, COUNT(*)
+FROM batch_sale_voids
+GROUP BY sale_id
+HAVING COUNT(*) > 1 OR bool_or(btrim(reason) = '');
+
+-- every void's inverse journal group balances
+SELECT v.void_id, v.txn_group_id
+FROM batch_sale_voids v
+LEFT JOIN ledger_entries le
+       ON le.reference_table = 'batch_sale_voids' AND le.reference_id = v.void_id
+GROUP BY v.void_id, v.txn_group_id
+HAVING COUNT(le.entry_id) = 0
+    OR COALESCE(SUM(le.debit), 0) <> COALESCE(SUM(le.credit), 0);
+
+-- no linked manual debit survives without its reversal for a voided direct sale
+SELECT t.batch_sale_id
+FROM trader_ledger_entries t
+JOIN batch_sale_voids v ON v.sale_id = t.batch_sale_id
+WHERE t.type = 'debit'
+  AND NOT EXISTS (
+      SELECT 1 FROM trader_ledger_entries r
+      WHERE r.batch_sale_id = t.batch_sale_id AND r.type = 'reversal'
+  );
+```
+
+**Status:** implemented offline with unit tests; not yet verified against live
+data (no live database access in this task). Reconciliation queries for legacy
+or ambiguous rows are in `database/history/2027-01-01-batch-sale-voids.md`.

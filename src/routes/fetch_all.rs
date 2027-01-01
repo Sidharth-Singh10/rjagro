@@ -7,6 +7,7 @@ use crate::{
         allocation_batch_costs_handler, allocation_category_totals_handler, allocation_fcr_handler,
         batch_feed_lines_handler, feed_summary_handler,
     },
+    handlers::batch_sales::get_batch_sale_voids_handler,
     handlers::fetch_all::{
         get_all_farmer_commission_history_handler, get_batch_allocation_lines_handler,
         get_batch_allocation_lines_paginated_handler, get_batch_allocations_handler,
@@ -40,6 +41,7 @@ pub fn fetch_all() -> Router<DatabaseConnection> {
         .route("/stock_receipts", get(get_stock_receipts_handler))
         .route("/ledger_accounts", get(get_ledger_accounts_handler))
         .route("/batch_sales", get(get_batch_sales_handler))
+        .route("/batch_sale_voids", get(get_batch_sale_voids_handler))
         .route(
             "/batch_closure_summary",
             get(get_batch_closure_summary_handler),

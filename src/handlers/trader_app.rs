@@ -51,6 +51,7 @@ pub(crate) fn parse_order_status(raw: &str) -> Option<OrderStatus> {
         "CANCELLED_BY_TRADER" => Some(OrderStatus::CancelledByTrader),
         "REJECTED_BY_SUPERVISOR" => Some(OrderStatus::RejectedBySupervisor),
         "EXPIRED" => Some(OrderStatus::Expired),
+        "REVERSED" => Some(OrderStatus::Reversed),
         _ => None,
     }
 }
@@ -63,6 +64,7 @@ pub(crate) fn order_status_str(status: OrderStatus) -> String {
         OrderStatus::CancelledByTrader => "CANCELLED_BY_TRADER".to_string(),
         OrderStatus::RejectedBySupervisor => "REJECTED_BY_SUPERVISOR".to_string(),
         OrderStatus::Expired => "EXPIRED".to_string(),
+        OrderStatus::Reversed => "REVERSED".to_string(),
     }
 }
 
@@ -102,6 +104,20 @@ pub async fn credit_summary_handler(
         .fold(sea_orm::prelude::Decimal::ZERO, |acc, e| acc + e.amount);
 
     let dues = dues + manual_debits;
+
+    // Voids append a reversal row that cancels the linked manual debit while
+    // preserving both rows. Subtracting it here keeps the original debit
+    // visible in history and stops the voided sale from being billed.
+    let manual_reversals = trader_ledger_entries::Entity::find()
+        .filter(trader_ledger_entries::Column::TraderId.eq(trader_id))
+        .filter(trader_ledger_entries::Column::EntryType.eq(LedgerEntryType::Reversal))
+        .all(&db)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .into_iter()
+        .fold(sea_orm::prelude::Decimal::ZERO, |acc, e| acc + e.amount);
+
+    let dues = dues - manual_reversals;
 
     // Payments recorded on the per-trader ledger (trader_ledger_entries).
     // NOTE: the legacy `trader_payments` table references the old `traders`
@@ -671,4 +687,21 @@ pub(crate) async fn build_order_responses(
         .collect();
 
     Ok(out)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reversed_order_status_round_trips_and_serializes() {
+        let status = parse_order_status("REVERSED").expect("REVERSED is accepted");
+        assert_eq!(status, OrderStatus::Reversed);
+        assert_eq!(order_status_str(OrderStatus::Reversed), "REVERSED");
+        assert_eq!(
+            serde_json::to_string(&OrderStatus::Reversed).unwrap(),
+            r#""Reversed""#
+        );
+    }
 }

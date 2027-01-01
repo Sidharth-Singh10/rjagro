@@ -240,6 +240,7 @@ export default function BatchDetailsPage() {
                                 appTraders={appTraders}
                                 batchId={batchId}
                                 queryClient={queryClient}
+                                isAdmin={isAdmin}
                             />
                         </div>
                     )}

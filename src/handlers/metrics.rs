@@ -374,11 +374,15 @@ pub async fn refresh_metrics_range(
             .unwrap_or(range_end),
     );
 
-    let sales = batch_sales::Entity::find()
+    let voided_sales = crate::handlers::batch_sales::voided_sale_ids(db).await?;
+    let mut sales_query = batch_sales::Entity::find()
         .filter(batch_sales::Column::CreatedAt.gte(range_start_dt))
-        .filter(batch_sales::Column::CreatedAt.lt(range_end_exclusive_dt))
-        .all(db)
-        .await?;
+        .filter(batch_sales::Column::CreatedAt.lt(range_end_exclusive_dt));
+    if !voided_sales.is_empty() {
+        sales_query =
+            sales_query.filter(batch_sales::Column::Id.is_not_in(voided_sales.clone()));
+    }
+    let sales = sales_query.all(db).await?;
 
     let closures = batch_closure_summary::Entity::find()
         .filter(batch_closure_summary::Column::EndDate.gte(range_start))
@@ -391,10 +395,12 @@ pub async fn refresh_metrics_range(
     let closed_batch_sales = if closed_batch_ids.is_empty() {
         Vec::new()
     } else {
-        batch_sales::Entity::find()
-            .filter(batch_sales::Column::BatchId.is_in(closed_batch_ids.clone()))
-            .all(db)
-            .await?
+        let mut query = batch_sales::Entity::find()
+            .filter(batch_sales::Column::BatchId.is_in(closed_batch_ids.clone()));
+        if !voided_sales.is_empty() {
+            query = query.filter(batch_sales::Column::Id.is_not_in(voided_sales.clone()));
+        }
+        query.all(db).await?
     };
 
     // Ledger entries from range start onwards: covers in-period flows plus the

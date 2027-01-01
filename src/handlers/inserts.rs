@@ -394,8 +394,15 @@ pub async fn create_batch_closure_summary(
     // Authoritative revenue: sum of recorded sales for the batch.
     // Falls back to the payload value (manual adjustment) when no sales exist.
     use sea_orm::{ColumnTrait, QueryFilter};
-    let sales_total: Decimal = batch_sales::Entity::find()
-        .filter(batch_sales::Column::BatchId.eq(payload.batch_id))
+    let voided = crate::handlers::batch_sales::voided_sale_ids(&txn)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut sales_query = batch_sales::Entity::find()
+        .filter(batch_sales::Column::BatchId.eq(payload.batch_id));
+    if !voided.is_empty() {
+        sales_query = sales_query.filter(batch_sales::Column::Id.is_not_in(voided));
+    }
+    let sales_total: Decimal = sales_query
         .all(&txn)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?

@@ -364,6 +364,7 @@ const AppTradersModule: React.FC = () => {
                                         {ledger.entries.map((entry: TraderLedgerEntryView) => {
                                             const isDebit = entry.entry_type === "debit";
                                             const isPayment = entry.entry_type === "payment";
+                                            const isReversal = entry.entry_type === "reversal";
                                             return (
                                                 <tr key={entry.id ?? `${entry.entry_type}-${entry.created_at}`} className="hover:bg-gray-50">
                                                     <td className="px-5 py-4 whitespace-nowrap text-gray-600">{fmtDate(entry.created_at)}</td>
@@ -372,22 +373,26 @@ const AppTradersModule: React.FC = () => {
                                                             ? entry.inquiry_number
                                                                 ? `Order debit · ${entry.inquiry_number}`
                                                                 : "Batch sale debit"
-                                                            : `Payment${entry.payment_mode ? ` (${entry.payment_mode})` : ""}`}
+                                                            : isReversal
+                                                                ? "Batch sale void reversal"
+                                                                : `Payment${entry.payment_mode ? ` (${entry.payment_mode})` : ""}`}
                                                     </td>
                                                     <td className="px-5 py-4 text-gray-500 font-mono text-xs">
                                                         {entry.inquiry_number ?? (entry.id ? `#${entry.id}` : "—")}
                                                     </td>
                                                     <td className="px-5 py-4">
                                                         <span className={`inline-flex px-2 py-1 rounded-full text-xs font-medium border ${
-                                                            isPayment
-                                                                ? "bg-green-50 text-green-700 border-green-200"
-                                                                : "bg-green-50 text-green-700 border-green-200"
+                                                            isReversal
+                                                                ? "bg-amber-50 text-amber-700 border-amber-200"
+                                                                : isPayment
+                                                                    ? "bg-green-50 text-green-700 border-green-200"
+                                                                    : "bg-green-50 text-green-700 border-green-200"
                                                         }`}>
-                                                            {isDebit ? "Debit" : isPayment ? "Payment" : entry.entry_type}
+                                                            {isDebit ? "Debit" : isPayment ? "Payment" : isReversal ? "Reversal" : entry.entry_type}
                                                         </span>
                                                     </td>
                                                     <td className="px-5 py-4 text-right font-medium text-gray-900">
-                                                        {isDebit ? `₹${fmtMoney(entry.amount)}` : "—"}
+                                                        {isDebit ? `₹${fmtMoney(entry.amount)}` : isReversal ? `-₹${fmtMoney(entry.amount)}` : "—"}
                                                     </td>
                                                     <td className="px-5 py-4 text-right font-medium text-green-600">
                                                         {isPayment ? `₹${fmtMoney(entry.amount)}` : "—"}

@@ -168,9 +168,19 @@ pub async fn get_trader_receivables(
     State(db): State<DatabaseConnection>,
     Path(trader_id): Path<i32>,
 ) -> Result<Json<Vec<TraderReceivable>>, StatusCode> {
-    let payables = batch_sales::Entity::find()
+    let voided = crate::handlers::batch_sales::voided_sale_ids(&db)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to fetch batch sale voids: {:?}", e);
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
+    let mut query = batch_sales::Entity::find()
         .filter(batch_sales::Column::TraderId.eq(trader_id))
-        .filter(batch_sales::Column::PaymentType.eq(PaymentType::Receivable))
+        .filter(batch_sales::Column::PaymentType.eq(PaymentType::Receivable));
+    if !voided.is_empty() {
+        query = query.filter(batch_sales::Column::Id.is_not_in(voided));
+    }
+    let payables = query
         .order_by_desc(batch_sales::Column::CreatedAt)
         .all(&db)
         .await
@@ -233,6 +243,9 @@ pub async fn get_trader_ledger_handler(
             CAST(payment_type AS TEXT) AS entry_type
         FROM batch_sales 
         WHERE trader_id = $1
+          AND NOT EXISTS (
+              SELECT 1 FROM batch_sale_voids v WHERE v.sale_id = batch_sales.id
+          )
 
         UNION ALL
 

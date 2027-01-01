@@ -205,8 +205,19 @@ pub async fn get_sales_by_batch_id_handler(
     State(db): State<DatabaseConnection>,
     Path(batch_id): Path<i32>,
 ) -> impl IntoResponse {
-    let sales_result = batch_sales::Entity::find()
-        .filter(batch_sales::Column::BatchId.eq(batch_id))
+    let voided = match crate::handlers::batch_sales::voided_sale_ids(&db).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            eprintln!("Failed to fetch batch sale voids: {}", e);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let mut query = batch_sales::Entity::find()
+        .filter(batch_sales::Column::BatchId.eq(batch_id));
+    if !voided.is_empty() {
+        query = query.filter(batch_sales::Column::Id.is_not_in(voided));
+    }
+    let sales_result = query
         .order_by_desc(batch_sales::Column::Id)
         .all(&db)
         .await;
