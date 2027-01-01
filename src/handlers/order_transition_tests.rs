@@ -483,6 +483,152 @@ fn close_payload(weight: &str, birds: i32, rate: &str) -> CloseOrderPayload {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn credit_limit_serializes_different_batches_and_audits_only_approved_sales() {
+    let Some(db) = connect_test_db().await else {
+        return;
+    };
+    let _guard = TEST_LOCK.lock().await;
+    let a = create_fixture(&db, "live", Some(OrderStatus::WeightEntered), false).await;
+    let b = create_fixture(&db, "live", None, false).await;
+    exec_sql(
+        &db,
+        "UPDATE app_traders SET credit_limit=100 WHERE id=$1",
+        vec![a.app_trader_id.into()],
+    )
+    .await;
+    let sale = || CreateBatchSale {
+        item_code: "DC101".into(),
+        batch_id: b.batch_id,
+        trader_id: a.legacy_trader_id,
+        avg_weight: dec("10"),
+        rate: dec("10"),
+        quantity: dec("5"),
+        payment_type: PaymentType::Receivable,
+        created_by: 999,
+        app_trader_id: Some(a.app_trader_id),
+        sale_date: Utc::now().date_naive(),
+    };
+    let close = || {
+        close_order_handler(
+            State(db.clone()),
+            Path(a.order_id.unwrap()),
+            Extension(a.supervisor_id.to_string()),
+            Json(close_payload("10", 5, "10")),
+        )
+    };
+    let direct = || {
+        create_batch_sale(
+            State(db.clone()),
+            Extension(b.supervisor_id.to_string()),
+            Json(sale()),
+        )
+    };
+    // Require both writers to reach the trader lock before releasing it.
+    let blocker = db.begin().await.unwrap();
+    blocker
+        .query_one(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT id FROM app_traders WHERE id=$1 FOR NO KEY UPDATE",
+            [a.app_trader_id.into()],
+        ))
+        .await
+        .unwrap();
+    let release = async {
+        wait_for_lock_waiters(&db, 2).await;
+        blocker.commit().await.unwrap();
+    };
+    let (x, y, _) = tokio::join!(close(), direct(), release);
+    assert_ne!(x.is_ok(), y.is_ok());
+    let order_won = x.is_ok();
+    assert_eq!(x.err().or(y.err()), Some(StatusCode::PAYMENT_REQUIRED));
+    let mut legacy = sale();
+    legacy.app_trader_id = None;
+    assert_eq!(
+        create_batch_sale(
+            State(db.clone()),
+            Extension(b.supervisor_id.to_string()),
+            Json(legacy)
+        )
+        .await
+        .unwrap_err(),
+        StatusCode::CONFLICT
+    );
+    let admin = query_i32(
+        &db,
+        "UPDATE users SET role='admin' WHERE user_id=$1 RETURNING user_id AS id",
+        vec![b.supervisor_id.into()],
+    )
+    .await;
+    use super::credit_limit::Approval;
+    let approval = |sale, reason: &str| Approval {
+        sale,
+        reason: reason.to_string(),
+        expected_limit: dec("100"),
+        expected_balance: dec("100"),
+    };
+    let approve_direct = |reason: &str| {
+        super::batch_sales::approve_direct_sale(
+            State(db.clone()),
+            Extension(admin.to_string()),
+            Json(approval(sale(), reason)),
+        )
+    };
+    assert_eq!(
+        approve_direct("   ").await.unwrap_err(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        super::batch_sales::approve_direct_sale(
+            State(db.clone()),
+            Extension(a.supervisor_id.to_string()),
+            Json(approval(sale(), "Not an admin")),
+        )
+        .await
+        .unwrap_err(),
+        StatusCode::FORBIDDEN
+    );
+    if order_won {
+        let _ = approve_direct("Approved shipment").await.unwrap();
+    } else {
+        let _ = super::supervisor_app::approve_close(
+            State(db.clone()),
+            Path(a.order_id.unwrap()),
+            Extension(admin.to_string()),
+            Json(Approval {
+                sale: close_payload("10", 5, "10"),
+                reason: "Approved shipment".into(),
+                expected_limit: dec("100"),
+                expected_balance: dec("100"),
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let approvals = query_i32(
+        &db,
+        "SELECT count(*)::int AS id FROM credit_limit_overrides
+         WHERE trader_id=$1 AND approved_by=$2 AND outstanding_before=100
+         AND sale_amount=100 AND reason='Approved shipment'",
+        vec![a.app_trader_id.into(), admin.into()],
+    )
+    .await;
+    assert_eq!(approvals, 1);
+    assert_eq!(
+        approve_direct("Stale approval").await.unwrap_err(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        query_i32(
+            &db,
+            "SELECT count(*)::int AS id FROM batch_sales WHERE app_trader_id=$1",
+            vec![a.app_trader_id.into()]
+        )
+        .await,
+        2
+    );
+}
+
 fn reject_payload(reason: &str) -> RejectOrderPayload {
     RejectOrderPayload {
         reason: reason.to_string(),

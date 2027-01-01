@@ -638,6 +638,7 @@ export interface BatchSale {
 }
 
 export interface BatchSalePayload {
+  approval?: { reason: string; expected_limit: string; expected_balance: string };
   item_code: string;
   batch_id: number;
   trader_id: number;

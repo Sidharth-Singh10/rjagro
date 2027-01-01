@@ -2,6 +2,8 @@ import { AppTrader, BatchSalePayload, Trader } from "@/app/types/interfaces";
 import FieldLabel from '@/app/components/ui/field_label';
 import { Save, X } from "lucide-react";
 import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import api from "@/app/utils/api";
 
 const inputBaseClasses = "w-full px-3.5 py-2.5 border border-gray-300 rounded-lg shadow-sm focus:ring-2 focus:ring-green-500/30 focus:border-green-600 outline-none transition-all";
 
@@ -23,7 +25,8 @@ interface BatchSaleFormState extends Omit<BatchSalePayload, 'trader_id' | 'app_t
 interface AddBatchSaleModalProps {
     isOpen: boolean;
     onClose: () => void;
-    onSubmit: (payload: BatchSalePayload) => Promise<void>;
+    onSubmit: (payload: BatchSalePayload) => Promise<boolean>;
+    isAdmin: boolean;
     isSubmitting: boolean;
     batchId: number;
     traders: Trader[];
@@ -34,6 +37,7 @@ const AddBatchSaleModal: React.FC<AddBatchSaleModalProps> = ({
     isOpen,
     onClose,
     onSubmit,
+    isAdmin,
     isSubmitting,
     batchId,
     traders,
@@ -56,6 +60,20 @@ const AddBatchSaleModal: React.FC<AddBatchSaleModalProps> = ({
     };
 
     const [formState, setFormState] = useState(initialFormState);
+    const [reason, setReason] = useState("");
+    const receivable = formState.payment_type === "Receivable";
+    const appId = formState.app_trader_id;
+    const linked = receivable && appTraders.some(t => t.credit_limit != null && t.linked_trader_id === formState.trader_id);
+    const { data: credit, refetch, isError } = useQuery({
+        queryKey: ["sale-credit", appId],
+        enabled: isOpen && receivable && !!appId,
+        queryFn: async () => (await api.get<{credit_limit: string | null; total_dues: string; remaining_credit: string | null}>(
+            `/supervisor/traders/${appId}/credit`)).data,
+    });
+    const excess = receivable && credit?.remaining_credit != null
+        ? Math.round(formState.value * 100) - Math.round(Number(credit.remaining_credit) * 100) : 0;
+    const over = excess > 0 && formState.value > 0;
+    useEffect(() => { setReason(""); }, [isOpen, appId, receivable, formState.value]);
 
     useEffect(() => {
         if (isOpen) {
@@ -80,7 +98,7 @@ const AddBatchSaleModal: React.FC<AddBatchSaleModalProps> = ({
     const calculateValue = (weight: number | string, rate: number | string) => {
         const w = Number(weight) || 0;
         const r = Number(rate) || 0;
-        return Math.round(w * r * 100) / 100;
+        return Math.round(Math.round(w * 100) * Math.round(r * 100) / 100) / 100;
     };
 
     const handleTraderSelect = (value: string) => {
@@ -150,8 +168,15 @@ const AddBatchSaleModal: React.FC<AddBatchSaleModalProps> = ({
             sale_date: formState.sale_date,
         };
 
-        await onSubmit(payload);
-        resetForm();
+        if (linked) return;
+        if (over) {
+            if (!isAdmin || !reason.trim() || credit?.credit_limit == null) return;
+            payload.approval = { reason: reason.trim(), expected_limit: credit.credit_limit, expected_balance: credit.total_dues };
+        }
+        const saved = await onSubmit(payload);
+        if (appId && receivable) void refetch();
+        setReason("");
+        if (saved) resetForm();
     };
 
     if (!isOpen) return null;
@@ -313,6 +338,15 @@ const AddBatchSaleModal: React.FC<AddBatchSaleModalProps> = ({
                     </div>
                 </div>
 
+                {linked && <p role="alert" className="px-6 pb-4 text-amber-900">Select this customer under App Traders to use their credit account.</p>}
+                {isError && appId && receivable && <p className="px-6 pb-4">Credit preview unavailable. Credit will be checked on submission.</p>}
+                {over && <div role="alert" className="mx-6 mb-4 p-4 bg-amber-50 text-amber-950 rounded-lg">
+                    <p>Current balance ₹{credit?.total_dues}. This sale exceeds the ₹{credit?.credit_limit} limit by ₹{(excess / 100).toFixed(2)}.</p>
+                    {isAdmin ? <label>Approval reason
+                        <textarea required maxLength={500} className={inputBaseClasses} value={reason} onChange={e => setReason(e.target.value)} />
+                    </label> : <p>Admin approval required.</p>}
+                    <button className="underline" onClick={() => void refetch()}>Refresh credit</button>
+                </div>}
                 {/* Modal Footer */}
                 <div className="px-6 py-5 border-t border-gray-100 bg-gray-50/80 flex justify-end gap-3 rounded-b-xl">
                     <button
@@ -323,7 +357,7 @@ const AddBatchSaleModal: React.FC<AddBatchSaleModalProps> = ({
                     </button>
                     <button
                         onClick={handleSubmit}
-                        disabled={isSubmitting}
+                        disabled={isSubmitting || linked || (over && (!isAdmin || !reason.trim()))}
                         // Changed to blue background
                         className={`flex items-center gap-2 px-6 py-2.5 bg-green-600 text-white rounded-lg hover:bg-green-700 focus:ring-4 focus:ring-green-500/30 transition-all duration-200 font-medium text-sm shadow-md ${isSubmitting ? "opacity-70 cursor-not-allowed" : ""
                             }`}
@@ -333,7 +367,7 @@ const AddBatchSaleModal: React.FC<AddBatchSaleModalProps> = ({
                         ) : (
                             <Save size={18} />
                         )}
-                        {isSubmitting ? "Saving..." : "Save Sale"}
+                        {isSubmitting ? "Saving..." : over && isAdmin ? "Approve exception and save" : "Save Sale"}
                     </button>
                 </div>
             </div>

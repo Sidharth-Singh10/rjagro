@@ -16,8 +16,15 @@ pub fn supervisor_app_routes() -> Router<DatabaseConnection> {
         .route("/batches", get(supervisor_batches_handler))
         .route("/batches/{id}/pending-orders", get(pending_orders_handler))
         .route("/traders", get(all_app_traders_handler))
+        .route(
+            "/traders/{id}/credit",
+            get(crate::handlers::credit_limit::preview),
+        )
         .route("/orders", get(all_orders_handler))
-        .route("/orders/paginated", get(supervisor_orders_paginated_handler))
+        .route(
+            "/orders/paginated",
+            get(supervisor_orders_paginated_handler),
+        )
         .route("/orders/confirm-queue", get(confirm_queue_handler))
         .route("/orders/{id}", get(order_detail_handler))
         .route("/orders/{id}/weight", patch(enter_weight_handler))

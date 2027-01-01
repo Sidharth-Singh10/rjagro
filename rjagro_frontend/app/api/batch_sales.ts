@@ -35,22 +35,27 @@ export const handleAddBatchSale = async (
     !payload.payment_type
   ) {
     toast.error("Please fill in all required fields");
-    return;
+    return false;
   }
 
   setLoading(true);
   toast.info("Adding batch sale...");
 
   try {
-    await api.post("/insert/batch_sales", payload);
+    const { approval, ...sale } = payload;
+    if (approval) await api.post("/admin/batch_sales/approve-credit", { sale, ...approval });
+    else await api.post("/insert/batch_sales", sale);
 
     queryClient.invalidateQueries(["batch_sales"]);
 
     toast.success("Batch sale added successfully!");
     if (onSuccess) onSuccess();
+    return true;
   } catch (error) {
-    console.error("Error adding batch sale:", error);
-    toast.error("Error adding batch sale");
+    const status = (error as { response?: { status: number } }).response?.status;
+    toast.error(status === 402 ? "Credit limit exceeded. Review the updated balance." :
+      status === 409 ? "Stock or credit changed. Review the sale before retrying." : "Error adding batch sale");
+    return false;
   } finally {
     setLoading(false);
   }

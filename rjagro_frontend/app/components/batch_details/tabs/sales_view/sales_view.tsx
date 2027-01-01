@@ -39,7 +39,7 @@ const BatchSalesTable: React.FC<BatchSalesTableProps> = ({
     });
 
     const handleCreateSale = async (payload: BatchSalePayload) => {
-        await handleAddBatchSale(
+        return handleAddBatchSale(
             payload,
             queryClient,
             setIsSubmitting,
@@ -64,6 +64,7 @@ const BatchSalesTable: React.FC<BatchSalesTableProps> = ({
             )}
 
             <AddBatchSaleModal
+                isAdmin={isAdmin}
                 isOpen={isModalOpen}
                 onClose={() => setIsModalOpen(false)}
                 onSubmit={handleCreateSale}

@@ -81,10 +81,18 @@ pub async fn credit_summary_handler(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
 
+    credit_summary(&db, &trader).await.map(Json)
+}
+
+pub(crate) async fn credit_summary<C: ConnectionTrait>(
+    db: &C,
+    trader: &app_traders::Model,
+) -> Result<CreditSummary, StatusCode> {
+    let trader_id = trader.id;
     let dues = orders::Entity::find()
         .filter(orders::Column::TraderId.eq(trader_id))
         .filter(orders::Column::Status.eq(OrderStatus::Confirmed))
-        .all(&db)
+        .all(db)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .into_iter()
@@ -97,7 +105,7 @@ pub async fn credit_summary_handler(
     let manual_debits = trader_ledger_entries::Entity::find()
         .filter(trader_ledger_entries::Column::TraderId.eq(trader_id))
         .filter(trader_ledger_entries::Column::EntryType.eq(LedgerEntryType::Debit))
-        .all(&db)
+        .all(db)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .into_iter()
@@ -111,7 +119,7 @@ pub async fn credit_summary_handler(
     let manual_reversals = trader_ledger_entries::Entity::find()
         .filter(trader_ledger_entries::Column::TraderId.eq(trader_id))
         .filter(trader_ledger_entries::Column::EntryType.eq(LedgerEntryType::Reversal))
-        .all(&db)
+        .all(db)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .into_iter()
@@ -125,7 +133,7 @@ pub async fn credit_summary_handler(
     let paid = trader_ledger_entries::Entity::find()
         .filter(trader_ledger_entries::Column::TraderId.eq(trader_id))
         .filter(trader_ledger_entries::Column::EntryType.eq(LedgerEntryType::Payment))
-        .all(&db)
+        .all(db)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .into_iter()
@@ -134,14 +142,14 @@ pub async fn credit_summary_handler(
     let total_dues = dues - paid;
     let remaining_credit = trader.credit_limit.map(|limit| limit - total_dues);
 
-    Ok(Json(CreditSummary {
+    Ok(CreditSummary {
         trader_id,
         credit_limit: trader.credit_limit,
         credit_terms_days: trader.credit_terms_days,
         total_dues,
         total_paid: paid,
         remaining_credit,
-    }))
+    })
 }
 
 /// GET /trader/batches/live
@@ -688,7 +696,6 @@ pub(crate) async fn build_order_responses(
 
     Ok(out)
 }
-
 
 #[cfg(test)]
 mod tests {

@@ -3,6 +3,7 @@ use crate::handlers::bird_ledger::{
 };
 use std::collections::HashMap;
 
+use super::credit_limit::{self, Approval, Exception};
 use crate::consts::{has_at_most_two_decimals, round_money};
 use crate::handlers::batch_sales::{insert_batch_sales_ledger_entries, update_batch_financials};
 use crate::handlers::order_transitions::{
@@ -70,7 +71,7 @@ fn supervisor_id_from_sub(sub: &str) -> Result<i32, StatusCode> {
 async fn write_audit<C: ConnectionTrait>(
     txn: &C,
     order_id: i32,
-    actor_id: i32,
+    (actor_id, actor_type): (i32, &str),
     action: &str,
     field: Option<&str>,
     old: Option<&str>,
@@ -78,7 +79,7 @@ async fn write_audit<C: ConnectionTrait>(
 ) -> Result<(), StatusCode> {
     let row = audit_log::ActiveModel {
         order_id: Set(order_id),
-        actor_type: Set("supervisor".to_string()),
+        actor_type: Set(actor_type.to_string()),
         actor_id: Set(actor_id),
         action: Set(action.to_string()),
         field_changed: Set(field.map(String::from)),
@@ -207,7 +208,7 @@ async fn enter_weight_in_txn(
     write_audit(
         txn,
         order_id,
-        actor_id,
+        (actor_id, "supervisor"),
         "weight_entered",
         Some("weight"),
         None,
@@ -217,7 +218,7 @@ async fn enter_weight_in_txn(
     write_audit(
         txn,
         order_id,
-        actor_id,
+        (actor_id, "supervisor"),
         "birds_entered",
         Some("birds"),
         None,
@@ -300,7 +301,7 @@ async fn clear_weight_in_txn(
     write_audit(
         txn,
         order_id,
-        actor_id,
+        (actor_id, "supervisor"),
         "weight_cleared",
         Some("weight"),
         old_weight.as_deref(),
@@ -311,7 +312,7 @@ async fn clear_weight_in_txn(
     write_audit(
         txn,
         order_id,
-        actor_id,
+        (actor_id, "supervisor"),
         "birds_cleared",
         Some("actual_birds"),
         old_birds.as_deref(),
@@ -322,7 +323,7 @@ async fn clear_weight_in_txn(
         write_audit(
             txn,
             order_id,
-            actor_id,
+            (actor_id, "supervisor"),
             "status_change",
             Some("status"),
             Some(&order_status_str(OrderStatus::WeightEntered)),
@@ -383,6 +384,7 @@ async fn close_order_in_txn(
     order_id: i32,
     actor_id: i32,
     payload: &CloseOrderPayload,
+    approval: Option<Exception>,
 ) -> Result<orders::Model, StatusCode> {
     // Close touches batch-level financial totals, so it holds the batch row
     // exclusively; the batch is always locked before the order.
@@ -393,11 +395,18 @@ async fn close_order_in_txn(
 
     // Money is stored with 2-decimal precision in orders, receipts, journals and
     // account balances; round once and reuse the same amount everywhere.
-    let total_amount = round_money(payload.actual_weight * payload.entry_rate);
+    let total_amount = round_money(
+        payload
+            .actual_weight
+            .checked_mul(payload.entry_rate)
+            .ok_or(StatusCode::BAD_REQUEST)?,
+    );
     if total_amount <= Decimal::ZERO {
         return Err(StatusCode::BAD_REQUEST);
     }
 
+    let app_trader =
+        credit_limit::check(txn, order.trader_id, total_amount, approval.as_ref()).await?;
     let changes = orders::ActiveModel {
         actual_weight: Set(Some(payload.actual_weight)),
         actual_birds: Set(Some(payload.actual_birds)),
@@ -410,10 +419,18 @@ async fn close_order_in_txn(
     let updated =
         update_order_conditionally(txn, order_id, OrderStatus::WeightEntered, changes).await?;
 
+    let actor = (
+        actor_id,
+        if approval.is_some() {
+            "admin"
+        } else {
+            "supervisor"
+        },
+    );
     write_audit(
         txn,
         order_id,
-        actor_id,
+        actor,
         "rate_set",
         Some("entry_rate"),
         None,
@@ -423,7 +440,7 @@ async fn close_order_in_txn(
     write_audit(
         txn,
         order_id,
-        actor_id,
+        actor,
         "order_closed",
         Some("status"),
         Some(&order_status_str(OrderStatus::WeightEntered)),
@@ -433,12 +450,6 @@ async fn close_order_in_txn(
 
     // Append a row to batch_sales for this closed order. Every supervisor close
     // is a credit sale: Dr receivable 110 / Cr revenue 108, never cash.
-    let app_trader = app_traders::Entity::find_by_id(order.trader_id)
-        .one(txn)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
-
     let legacy_trader_id = app_trader.linked_trader_id.ok_or(StatusCode::BAD_REQUEST)?;
 
     let avg_weight = payload.actual_weight / Decimal::from(payload.actual_birds);
@@ -464,6 +475,9 @@ async fn close_order_in_txn(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
+    if let Some(approval) = approval {
+        approval.record(txn, &inserted_sale, actor_id).await?;
+    }
     // Deduct live birds through the same ledger path used by direct web sales.
     if let Err(e) = apply_bird_movement(
         txn,
@@ -515,6 +529,26 @@ pub async fn close_order_handler(
     Extension(sub): Extension<String>,
     Json(payload): Json<CloseOrderPayload>,
 ) -> Result<Json<OrderResponse>, StatusCode> {
+    close(db, order_id, sub, payload, None).await
+}
+
+pub async fn approve_close(
+    State(db): State<DatabaseConnection>,
+    Path(order_id): Path<i32>,
+    Extension(sub): Extension<String>,
+    Json(request): Json<Approval<CloseOrderPayload>>,
+) -> Result<Json<OrderResponse>, StatusCode> {
+    let (sale, approval) = request.split()?;
+    close(db, order_id, sub, sale, Some(approval)).await
+}
+
+async fn close(
+    db: DatabaseConnection,
+    order_id: i32,
+    sub: String,
+    payload: CloseOrderPayload,
+    approval: Option<Exception>,
+) -> Result<Json<OrderResponse>, StatusCode> {
     let actor_id = supervisor_id_from_sub(&sub)?;
     if payload.actual_weight <= Decimal::ZERO
         || payload.actual_birds <= 0
@@ -530,7 +564,7 @@ pub async fn close_order_handler(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
 
-    let updated = match close_order_in_txn(&txn, order_id, actor_id, &payload).await {
+    let updated = match close_order_in_txn(&txn, order_id, actor_id, &payload, approval).await {
         Ok(order) => order,
         Err(status) => {
             let _ = txn.rollback().await;
@@ -569,7 +603,7 @@ async fn reject_order_in_txn(
     write_audit(
         txn,
         order_id,
-        actor_id,
+        (actor_id, "supervisor"),
         "order_rejected",
         Some("status"),
         Some(&old_status),

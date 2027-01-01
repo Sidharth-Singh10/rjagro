@@ -32,6 +32,7 @@ pub mod traders;
 pub mod visibility;
 
 pub mod payment_idempotency;
+pub mod credit_limit;
 
 #[cfg(test)]
 mod bird_ledger_tests;

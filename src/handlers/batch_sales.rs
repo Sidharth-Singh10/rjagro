@@ -73,10 +73,33 @@ pub(crate) async fn voided_sale_ids<C: ConnectionTrait>(
         .collect())
 }
 
+use super::credit_limit::{self, Approval, Exception};
+
+pub async fn approve_direct_sale(
+    State(db): State<DatabaseConnection>,
+    Extension(sub): Extension<String>,
+    Json(request): Json<Approval<CreateBatchSale>>,
+) -> Result<Json<batch_sales::Model>, StatusCode> {
+    let (sale, approval) = request.split()?;
+    if sale.app_trader_id.is_none() || sale.payment_type != PaymentType::Receivable {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    sell(db, sub, sale, Some(approval)).await
+}
+
 pub async fn create_batch_sale(
     State(db): State<DatabaseConnection>,
     Extension(sub): Extension<String>,
     Json(payload): Json<CreateBatchSale>,
+) -> Result<Json<batch_sales::Model>, StatusCode> {
+    sell(db, sub, payload, None).await
+}
+
+async fn sell(
+    db: DatabaseConnection,
+    sub: String,
+    payload: CreateBatchSale,
+    approval: Option<Exception>,
 ) -> Result<Json<batch_sales::Model>, StatusCode> {
     let actor_id = sub.parse::<i32>().map_err(|_| StatusCode::UNAUTHORIZED)?;
     let txn = db.begin().await.map_err(|err| {
@@ -106,23 +129,39 @@ pub async fn create_batch_sale(
     // legacy trader via linked_trader_id (batch_sales.trader_id FKs to
     // `traders`). The app trader id is recorded separately for attribution.
     let (trader_id, app_trader_id) = if let Some(app_trader_id) = payload.app_trader_id {
-        let app_trader = app_traders::Entity::find_by_id(app_trader_id)
-            .one(&txn)
-            .await
-            .map_err(|err| {
-                eprintln!("Failed to fetch app trader {}: {:?}", app_trader_id, err);
-                StatusCode::INTERNAL_SERVER_ERROR
-            })?
-            .ok_or_else(|| {
-                eprintln!("App trader {} not found", app_trader_id);
-                StatusCode::NOT_FOUND
-            })?;
+        let app_trader = if payload.payment_type == PaymentType::Receivable {
+            credit_limit::check(&txn, app_trader_id, computed_value, approval.as_ref()).await?
+        } else {
+            app_traders::Entity::find_by_id(app_trader_id)
+                .one(&txn)
+                .await
+                .map_err(|err| {
+                    eprintln!("Failed to fetch app trader {}: {:?}", app_trader_id, err);
+                    StatusCode::INTERNAL_SERVER_ERROR
+                })?
+                .ok_or_else(|| {
+                    eprintln!("App trader {} not found", app_trader_id);
+                    StatusCode::NOT_FOUND
+                })?
+        };
         let linked = app_trader.linked_trader_id.ok_or_else(|| {
             eprintln!("App trader {} has no linked legacy trader", app_trader_id);
             StatusCode::BAD_REQUEST
         })?;
         (linked, Some(app_trader_id))
     } else {
+        // A linked customer cannot bypass their ceiling via the legacy selector.
+        if payload.payment_type == PaymentType::Receivable
+            && app_traders::Entity::find()
+                .filter(app_traders::Column::LinkedTraderId.eq(payload.trader_id))
+                .filter(app_traders::Column::CreditLimit.is_not_null())
+                .one(&txn)
+                .await
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .is_some()
+        {
+            return Err(StatusCode::CONFLICT);
+        }
         (payload.trader_id, None)
     };
 
@@ -149,6 +188,9 @@ pub async fn create_batch_sale(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
+    if let Some(approval) = approval {
+        approval.record(&txn, &inserted_sale, actor_id).await?;
+    }
     // Deduct live birds through the shared append-only ledger. Any failure
     // rolls back the sale, trader debit, ledger entries and summary together.
     if let Err(e) = apply_bird_movement(
