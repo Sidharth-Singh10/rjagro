@@ -132,5 +132,30 @@ async fn visit_lifecycle() {
         .await
         .unwrap()
         .is_none());
+    // Exercise the office handler against PostgreSQL's native status enum.
+    db.execute_unprepared(
+        "INSERT INTO batch_requirements VALUES
+            (10,1,1,1,'TEST',0.02,'pending',CURRENT_DATE),
+            (11,1,1,1,'TEST',1.00,'pending',CURRENT_DATE);
+         INSERT INTO visit_feed_requests (request_id,requirement_id,delivery_date)
+            SELECT gen_random_uuid(),requirement_id,CURRENT_DATE FROM batch_requirements;",
+    )
+    .await
+    .unwrap();
+    for id in [10, 11] {
+        let response = crate::handlers::batch_requirements::decline_batch_requirement_handler(
+            Path(id),
+            State(db.clone()),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let row = batch_requirements::Entity::find_by_id(id)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, RequirementStatus::Decline);
+    }
     db.close().await.unwrap();
 }

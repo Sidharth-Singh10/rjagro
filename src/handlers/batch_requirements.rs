@@ -13,7 +13,6 @@ use entity::{
 use entity::{
     batch_requirements, inventory, inventory_movements, sea_orm_active_enums::MovementType,
 };
-use sea_orm::sea_query::Expr;
 use sea_orm::{
     prelude::Decimal, ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection,
     DatabaseTransaction, DbBackend, EntityTrait, QueryFilter, QuerySelect, Set, TransactionTrait,
@@ -97,10 +96,11 @@ pub async fn decline_batch_requirement_handler(
     // Conditional update so a concurrent approval/decline can never be
     // overwritten by a stale decision.
     let updated = batch_requirements::Entity::update_many()
-        .col_expr(
-            batch_requirements::Column::Status,
-            Expr::value(RequirementStatus::Decline),
-        )
+        // Use the model so SeaORM casts the value to PostgreSQL's requirement_status.
+        .set(batch_requirements::ActiveModel {
+            status: Set(RequirementStatus::Decline),
+            ..Default::default()
+        })
         .filter(batch_requirements::Column::RequirementId.eq(requirement_id))
         .filter(batch_requirements::Column::Status.eq(RequirementStatus::Pending))
         .exec(&txn)
@@ -313,10 +313,10 @@ async fn approve_and_allocate(
 
     // 2. Claim the pending requirement atomically.
     let updated = batch_requirements::Entity::update_many()
-        .col_expr(
-            batch_requirements::Column::Status,
-            Expr::value(RequirementStatus::Accept),
-        )
+        .set(batch_requirements::ActiveModel {
+            status: Set(RequirementStatus::Accept),
+            ..Default::default()
+        })
         .filter(batch_requirements::Column::RequirementId.eq(requirement_id))
         .filter(batch_requirements::Column::Status.eq(RequirementStatus::Pending))
         .exec(txn)
